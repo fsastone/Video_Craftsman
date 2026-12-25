@@ -1,0 +1,773 @@
+"""Module 2: Local faster-whisper STT (word timestamps), SRT/compact export, and optional Ollama proofreading.
+
+Can be imported by Streamlit UI or run independently via CLI:
+    python -m core.whisper_engine transcribe <audio_or_video_path> --model large-v3-turbo --device cuda
+    python -m core.whisper_engine proofread <transcript_json_path> --ollama-model qwen2.5:7b
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import wave
+from pathlib import Path
+from typing import Callable, Optional
+
+import numpy as np
+import requests
+from pydantic import BaseModel, Field
+
+from core.config import (
+    DEFAULT_GLOSSARY_TERMS,
+    DEFAULT_OLLAMA_MODELS,
+    OUTPUTS_DIR,
+    VIDEO_EXTENSIONS,
+    clean_user_path,
+    ensure_workspace_dirs,
+    get_ffmpeg_path,
+    get_ollama_base_url,
+)
+from core.ffmpeg_tools import extract_whisper_audio
+
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+
+ProgressCallback = Callable[[float, str], None]
+
+WHISPER_MODEL_OPTIONS: list[str] = [
+    "large-v3-turbo",
+    "large-v3",
+    "medium",
+    "small",
+    "base",
+    "tiny",
+]
+
+_DLL_HANDLES: list[object] = []
+
+
+class WhisperEngineError(RuntimeError):
+    """Raised when Whisper transcription or Ollama proofreading fails."""
+
+
+class WordStamp(BaseModel):
+    """Single word/token timestamp emitted by faster-whisper."""
+
+    word: str
+    start: float
+    end: float
+    probability: float = 1.0
+
+
+class TranscriptSegment(BaseModel):
+    """Subtitle/transcript segment with optional word-level timestamps."""
+
+    index: int
+    start: float
+    end: float
+    text: str
+    words: list[WordStamp] = Field(default_factory=list)
+
+
+class TranscriptResult(BaseModel):
+    """Complete transcription result persisted as intermediate JSON."""
+
+    source_path: str
+    audio_path: str
+    model_name: str
+    device: str
+    compute_type: str
+    language: str
+    language_probability: float = 0.0
+    duration_sec: float = 0.0
+    initial_prompt: str = ""
+    segments: list[TranscriptSegment] = Field(default_factory=list)
+    proofread_model: Optional[str] = None
+    proofread_segments: Optional[list[TranscriptSegment]] = None
+
+
+def register_nvidia_dll_dirs() -> list[str]:
+    """Register pip-installed NVIDIA CUDA/cuDNN DLL directories on Windows."""
+    if os.name != "nt":
+        return []
+
+    added: list[str] = []
+    candidate_roots: list[Path] = []
+    for sp in sys.path:
+        if sp:
+            nv_dir = Path(sp) / "nvidia"
+            if nv_dir.is_dir():
+                candidate_roots.append(nv_dir)
+
+    seen: set[str] = set()
+    current_path = os.environ.get("PATH", "")
+    for nv_root in candidate_roots:
+        for bin_dir in nv_root.glob("*/bin"):
+            if bin_dir.is_dir():
+                dir_str = str(bin_dir.resolve())
+                if dir_str in seen:
+                    continue
+                seen.add(dir_str)
+                try:
+                    if hasattr(os, "add_dll_directory"):
+                        _DLL_HANDLES.append(os.add_dll_directory(dir_str))
+                    if dir_str not in current_path:
+                        current_path = f"{dir_str};{current_path}"
+                    added.append(dir_str)
+                except OSError:
+                    pass
+
+    if added:
+        os.environ["PATH"] = current_path
+    return added
+
+
+def get_cuda_info() -> dict[str, object]:
+    """Detect whether ctranslate2 sees CUDA devices and supported compute types."""
+    register_nvidia_dll_dirs()
+    try:
+        import ctranslate2
+
+        count = int(ctranslate2.get_cuda_device_count())
+        compute_types = (
+            sorted(ctranslate2.get_supported_compute_types("cuda")) if count > 0 else []
+        )
+        return {
+            "available": count > 0,
+            "device_count": count,
+            "compute_types": compute_types,
+            "ctranslate2_version": ctranslate2.__version__,
+        }
+    except Exception as exc:
+        return {
+            "available": False,
+            "device_count": 0,
+            "compute_types": [],
+            "error": str(exc),
+        }
+
+
+def format_srt_timestamp(seconds: float) -> str:
+    """Format seconds into SRT timestamp HH:MM:SS,mmm."""
+    ms_total = max(0, int(round(seconds * 1000)))
+    hours, rem = divmod(ms_total, 3_600_000)
+    minutes, rem = divmod(rem, 60_000)
+    secs, ms = divmod(rem, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{ms:03d}"
+
+
+def format_compact_timestamp(seconds: float) -> str:
+    """Format seconds into compact MM:SS.d (or HH:MM:SS.d if >= 1 hour)."""
+    sec = max(0.0, float(seconds))
+    hours = int(sec // 3600)
+    minutes = int((sec % 3600) // 60)
+    rem_sec = sec % 60
+    if hours > 0:
+        return f"{hours:02d}:{minutes:02d}:{rem_sec:04.1f}"
+    return f"{minutes:02d}:{rem_sec:04.1f}"
+
+
+def _clean_text(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _text_visual_length(text: str) -> int:
+    return len(text.strip())
+
+
+def split_segments_by_max_chars(
+    segments: list[TranscriptSegment],
+    max_chars: int = 15,
+) -> list[TranscriptSegment]:
+    """Split long subtitle segments to respect max_chars using word timestamps when available."""
+    if max_chars <= 0:
+        return [
+            TranscriptSegment(
+                index=i + 1,
+                start=s.start,
+                end=s.end,
+                text=_clean_text(s.text),
+                words=s.words,
+            )
+            for i, s in enumerate(segments)
+            if _clean_text(s.text)
+        ]
+
+    output: list[TranscriptSegment] = []
+    punct_breaks = set("，。！？、；：,.!?;:")
+
+    for seg in segments:
+        cleaned = _clean_text(seg.text)
+        if not cleaned:
+            continue
+
+        if _text_visual_length(cleaned) <= max_chars:
+            output.append(
+                TranscriptSegment(
+                    index=len(output) + 1,
+                    start=seg.start,
+                    end=seg.end,
+                    text=cleaned,
+                    words=seg.words,
+                )
+            )
+            continue
+
+        # Prefer word-level timestamps for accurate splitting
+        if seg.words:
+            buf_words: list[WordStamp] = []
+            buf_text = ""
+
+            def _flush() -> None:
+                nonlocal buf_words, buf_text
+                text_out = _clean_text(buf_text)
+                if text_out and buf_words:
+                    output.append(
+                        TranscriptSegment(
+                            index=len(output) + 1,
+                            start=buf_words[0].start,
+                            end=max(buf_words[-1].end, buf_words[0].start + 0.05),
+                            text=text_out,
+                            words=list(buf_words),
+                        )
+                    )
+                buf_words = []
+                buf_text = ""
+
+            for w in seg.words:
+                piece = w.word
+                candidate = _clean_text(buf_text + piece)
+                if buf_words and _text_visual_length(candidate) > max_chars:
+                    _flush()
+                buf_words.append(w)
+                buf_text += piece
+                if (
+                    buf_text.rstrip()
+                    and buf_text.rstrip()[-1] in punct_breaks
+                    and _text_visual_length(buf_text) >= max(4, max_chars // 2)
+                ):
+                    _flush()
+
+            _flush()
+        else:
+            # Fallback: split by punctuation or fixed length with proportional timing
+            chunks = _split_text_chunks(cleaned, max_chars)
+            total_len = sum(len(c) for c in chunks) or 1
+            duration = max(seg.end - seg.start, 0.1)
+            cursor = seg.start
+            for chunk in chunks:
+                part_dur = duration * (len(chunk) / total_len)
+                end_t = min(seg.end, cursor + part_dur)
+                output.append(
+                    TranscriptSegment(
+                        index=len(output) + 1,
+                        start=round(cursor, 3),
+                        end=round(max(end_t, cursor + 0.05), 3),
+                        text=chunk,
+                        words=[],
+                    )
+                )
+                cursor = end_t
+
+    for i, item in enumerate(output, start=1):
+        item.index = i
+    return output
+
+
+def _split_text_chunks(text: str, max_chars: int) -> list[str]:
+    """Split text cleanly along Chinese/English punctuation, then hard-wrap if needed."""
+    parts = [p.strip() for p in re.split(r"(?<=[，。！？、；：,.!?;:])", text) if p.strip()]
+    chunks: list[str] = []
+    cur = ""
+    for part in parts:
+        if len(part) > max_chars:
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            for i in range(0, len(part), max_chars):
+                chunks.append(part[i : i + max_chars].strip())
+        elif len(cur) + len(part) <= max_chars:
+            cur += part
+        else:
+            if cur:
+                chunks.append(cur)
+            cur = part
+    if cur:
+        chunks.append(cur)
+    return [c for c in chunks if c]
+
+
+def segments_to_srt(segments: list[TranscriptSegment]) -> str:
+    """Render transcript segments into standard .srt subtitle text."""
+    blocks: list[str] = []
+    for idx, seg in enumerate(segments, start=1):
+        text = _clean_text(seg.text)
+        if not text:
+            continue
+        start_ts = format_srt_timestamp(seg.start)
+        end_ts = format_srt_timestamp(max(seg.end, seg.start + 0.05))
+        blocks.append(f"{idx}\n{start_ts} --> {end_ts}\n{text}")
+    return "\n\n".join(blocks) + ("\n" if blocks else "")
+
+
+def segments_to_compact_text(segments: list[TranscriptSegment]) -> str:
+    """Render compact timestamp transcript `[MM:SS.d - MM:SS.d] 文字` for Module 3."""
+    lines: list[str] = []
+    for seg in segments:
+        text = _clean_text(seg.text)
+        if not text:
+            continue
+        lines.append(
+            f"[{format_compact_timestamp(seg.start)} - {format_compact_timestamp(seg.end)}] {text}"
+        )
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def build_initial_prompt(
+    glossary_terms: Optional[list[str]] = None,
+    custom_prompt: str = "",
+) -> str:
+    """Build Whisper initial_prompt combining Traditional Chinese guidance and glossary terms."""
+    parts: list[str] = ["以下是繁體中文徒手整復教學影片的逐字稿。"]
+    terms = [t.strip() for t in (glossary_terms or []) if t.strip()]
+    if terms:
+        parts.append("常用專有名詞：" + "、".join(terms) + "。")
+    if custom_prompt.strip():
+        parts.append(custom_prompt.strip())
+    return " ".join(parts)
+
+
+def _load_audio_float32_16k(audio_path: Path) -> np.ndarray:
+    """Load audio as 16kHz mono float32 numpy array (bypasses PyAV compatibility issues)."""
+    if audio_path.suffix.lower() == ".wav":
+        try:
+            with wave.open(str(audio_path), "rb") as wf:
+                if (
+                    wf.getnchannels() == 1
+                    and wf.getframerate() == 16000
+                    and wf.getsampwidth() == 2
+                ):
+                    raw = wf.readframes(wf.getnframes())
+                    return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        except wave.Error:
+            pass
+
+    ffmpeg = get_ffmpeg_path()
+    if not ffmpeg:
+        raise WhisperEngineError("找不到 ffmpeg，無法解碼非 16kHz 單聲道 WAV 的音訊檔。")
+
+    cmd = [
+        str(ffmpeg),
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(audio_path),
+        "-f",
+        "f32le",
+        "-acodec",
+        "pcm_f32le",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "pipe:1",
+    ]
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    res = subprocess.run(cmd, capture_output=True, creationflags=creationflags, check=False)
+    if res.returncode != 0:
+        err = res.stderr.decode("utf-8", errors="replace").strip()
+        raise WhisperEngineError(f"FFmpeg 音訊解碼失敗：{err}")
+    return np.frombuffer(res.stdout, dtype=np.float32).copy()
+
+
+def transcribe_media(
+    input_path: str | Path,
+    model_name: str = "large-v3-turbo",
+    device: str = "cuda",
+    compute_type: str = "float16",
+    language: Optional[str] = "zh",
+    initial_prompt: str = "",
+    vad_filter: bool = True,
+    beam_size: int = 5,
+    progress_callback: Optional[ProgressCallback] = None,
+) -> TranscriptResult:
+    """Transcribe an audio (.wav) or video file using faster-whisper with word_timestamps=True."""
+    ensure_workspace_dirs()
+    register_nvidia_dll_dirs()
+
+    src = clean_user_path(str(input_path)).resolve()
+    if not src.exists() or not src.is_file():
+        raise FileNotFoundError(f"找不到輸入音訊／影片檔案：{src}")
+
+    # Auto-extract 16kHz mono WAV if user passes a video file directly
+    if src.suffix.lower() in VIDEO_EXTENSIONS:
+        if progress_callback:
+            progress_callback(0.02, "偵測到影片檔，先呼叫模組 1 抽取 16kHz 單聲道 WAV...")
+
+        def _extract_cb(r: float, msg: str) -> None:
+            if progress_callback:
+                progress_callback(0.02 + r * 0.13, msg)
+
+        audio_path = extract_whisper_audio(src, progress_callback=_extract_cb)
+        base_progress = 0.15
+    else:
+        audio_path = src
+        base_progress = 0.0
+
+    effective_device = device
+    effective_compute = compute_type
+    if effective_device == "cpu" and effective_compute == "float16":
+        effective_compute = "int8"
+
+    if progress_callback:
+        progress_callback(
+            base_progress + 0.05,
+            f"載入 faster-whisper 模型：{model_name}（{effective_device} / {effective_compute}）...",
+        )
+
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError as exc:
+        raise WhisperEngineError("未安裝 faster-whisper，請先執行 pip install -r requirements.txt") from exc
+
+    try:
+        model = WhisperModel(
+            model_name,
+            device=effective_device,
+            compute_type=effective_compute,
+        )
+    except Exception as exc:
+        hint = ""
+        if effective_device == "cuda":
+            hint = "（若為 CUDA / cuDNN DLL 缺失，請確認已安裝 nvidia-cublas / nvidia-cudnn 或改用 CPU 模式測試）"
+        raise WhisperEngineError(f"載入 Whisper 模型失敗：{exc} {hint}") from exc
+
+    if progress_callback:
+        progress_callback(base_progress + 0.12, "開始執行語音辨識（word_timestamps=True）...")
+
+    lang_arg = None if (not language or language == "auto") else language
+    prompt_arg = initial_prompt.strip() or None
+
+    try:
+        audio_array = _load_audio_float32_16k(audio_path)
+        seg_iter, info = model.transcribe(
+            audio_array,
+            language=lang_arg,
+            initial_prompt=prompt_arg,
+            word_timestamps=True,
+            vad_filter=vad_filter,
+            beam_size=beam_size,
+        )
+        total_duration = float(getattr(info, "duration", 0.0) or 0.0)
+        detected_lang = str(getattr(info, "language", lang_arg or "unknown"))
+        lang_prob = float(getattr(info, "language_probability", 0.0) or 0.0)
+
+        segments: list[TranscriptSegment] = []
+        for idx, raw_seg in enumerate(seg_iter, start=1):
+            words: list[WordStamp] = []
+            if getattr(raw_seg, "words", None):
+                for w in raw_seg.words:
+                    words.append(
+                        WordStamp(
+                            word=str(w.word),
+                            start=round(float(w.start), 3),
+                            end=round(float(w.end), 3),
+                            probability=round(float(getattr(w, "probability", 1.0)), 4),
+                        )
+                    )
+            seg_obj = TranscriptSegment(
+                index=idx,
+                start=round(float(raw_seg.start), 3),
+                end=round(float(raw_seg.end), 3),
+                text=_clean_text(str(raw_seg.text)),
+                words=words,
+            )
+            if seg_obj.text:
+                segments.append(seg_obj)
+
+            if progress_callback and total_duration > 0:
+                ratio = min(max(seg_obj.end / total_duration, 0.0), 0.99)
+                mapped = base_progress + 0.12 + ratio * (0.88 - base_progress)
+                progress_callback(
+                    min(mapped, 0.99),
+                    f"轉錄中：{format_compact_timestamp(seg_obj.end)} / {format_compact_timestamp(total_duration)}（已辨識 {len(segments)} 段）",
+                )
+    except Exception as exc:
+        raise WhisperEngineError(f"Whisper 轉錄過程發生錯誤：{exc}") from exc
+
+    if progress_callback:
+        progress_callback(1.0, f"轉錄完成！共 {len(segments)} 段逐字稿。")
+
+    return TranscriptResult(
+        source_path=str(src),
+        audio_path=str(audio_path),
+        model_name=model_name,
+        device=effective_device,
+        compute_type=effective_compute,
+        language=detected_lang,
+        language_probability=round(lang_prob, 4),
+        duration_sec=round(total_duration, 3),
+        initial_prompt=initial_prompt.strip(),
+        segments=segments,
+    )
+
+
+def proofread_with_ollama(
+    segments: list[TranscriptSegment],
+    model: str = DEFAULT_OLLAMA_MODELS[0],
+    glossary_terms: Optional[list[str]] = None,
+    max_chars_per_line: int = 15,
+    remove_stutter: bool = True,
+    base_url: Optional[str] = None,
+    batch_size: int = 15,
+    timeout_sec: int = 120,
+    progress_callback: Optional[ProgressCallback] = None,
+) -> list[TranscriptSegment]:
+    """Proofread segments via local Ollama /api/chat: fix terminology, remove stutters, wrap lines."""
+    if not segments:
+        return []
+
+    url = f"{(base_url or get_ollama_base_url()).rstrip('/')}/api/chat"
+    terms = [t.strip() for t in (glossary_terms or DEFAULT_GLOSSARY_TERMS) if t.strip()]
+    terms_str = "、".join(terms) if terms else "（無特別指定）"
+
+    stutter_rule = (
+        "2. 刪除口吃、無意義重複字與贅詞（例如「那個、呃、就是就是」），讓教學語句流暢自然。"
+        if remove_stutter
+        else "2. 保留講者原口語習慣，但以括號標記明顯口吃重複處。"
+    )
+
+    system_prompt = (
+        "你是專業的台灣繁體中文教學影片字幕校對員（專精徒手整復、解剖與物理治療領域）。\n"
+        "請針對使用者提供的字幕 JSON 陣列逐條校對，嚴格遵守以下規則：\n"
+        f"1. 全部使用台灣繁體中文，並依專有名詞清單修正同音錯別字：{terms_str}\n"
+        f"{stutter_rule}\n"
+        f"3. 斷句整理：每條字幕文字長度盡量不超過 {max_chars_per_line} 個字；若原句過長可拆分為多條，並按字數比例合理分配在原本的 start 與 end 時間區間內。\n"
+        "4. 不可憑空捏造內容，也不可遺漏任何段落的資訊。\n"
+        '5. 必須回傳合法 JSON 物件，格式為：{"segments": [{"start": 0.0, "end": 2.5, "text": "校對後文字"}]}'
+    )
+
+    corrected_all: list[TranscriptSegment] = []
+    total_batches = (len(segments) + batch_size - 1) // batch_size
+
+    for batch_idx in range(total_batches):
+        batch = segments[batch_idx * batch_size : (batch_idx + 1) * batch_size]
+        if progress_callback:
+            progress_callback(
+                batch_idx / total_batches,
+                f"Ollama ({model}) 校對第 {batch_idx + 1}/{total_batches} 批字幕...",
+            )
+
+        payload_items = [
+            {
+                "index": s.index,
+                "start": round(s.start, 3),
+                "end": round(s.end, 3),
+                "text": s.text,
+            }
+            for s in batch
+        ]
+
+        body = {
+            "model": model,
+            "stream": False,
+            "format": "json",
+            "options": {"temperature": 0.1},
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {
+                    "role": "user",
+                    "content": "請校對以下字幕陣列並輸出 JSON：\n"
+                    + json.dumps(payload_items, ensure_ascii=False),
+                },
+            ],
+        }
+
+        try:
+            resp = requests.post(url, json=body, timeout=timeout_sec)
+            resp.raise_for_status()
+            data = resp.json()
+            content = data.get("message", {}).get("content", "")
+            parsed = json.loads(content)
+            raw_list = parsed.get("segments", []) if isinstance(parsed, dict) else []
+            if not isinstance(raw_list, list) or not raw_list:
+                raise ValueError("Ollama 回傳的 JSON 未包含有效 segments 陣列")
+
+            for item in raw_list:
+                txt = _clean_text(str(item.get("text", "")))
+                if not txt:
+                    continue
+                start_v = float(item.get("start", batch[0].start))
+                end_v = float(item.get("end", max(start_v + 0.5, batch[-1].end)))
+                corrected_all.append(
+                    TranscriptSegment(
+                        index=len(corrected_all) + 1,
+                        start=round(max(0.0, start_v), 3),
+                        end=round(max(start_v + 0.05, end_v), 3),
+                        text=txt,
+                        words=[],
+                    )
+                )
+        except requests.RequestException as exc:
+            raise WhisperEngineError(
+                f"連線本地 Ollama 失敗（{url}）：{exc}。請確認 Ollama 已啟動且已下載模型 `{model}`。"
+            ) from exc
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise WhisperEngineError(
+                f"解析 Ollama（{model}）校對結果失敗（第 {batch_idx + 1} 批）：{exc}"
+            ) from exc
+
+    # Ensure final line length constraint is respected cleanly
+    final_segments = split_segments_by_max_chars(corrected_all, max_chars=max_chars_per_line)
+    if progress_callback:
+        progress_callback(1.0, f"Ollama 校對完成！共 {len(final_segments)} 條字幕。")
+    return final_segments
+
+
+def export_transcript_outputs(
+    result: TranscriptResult,
+    max_chars_per_line: int = 15,
+    output_dir: Optional[Path] = None,
+    stem_override: Optional[str] = None,
+) -> dict[str, Path]:
+    """Export intermediate word-level JSON, compact timestamp TXT, and SRT subtitle files."""
+    ensure_workspace_dirs()
+    out_dir = (output_dir or OUTPUTS_DIR).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    stem = stem_override or Path(result.source_path).stem
+    # Strip trailing _16k_mono if audio was derived from Module 1
+    if stem.endswith("_16k_mono"):
+        stem = stem[: -len("_16k_mono")]
+
+    json_path = out_dir / f"{stem}_transcript.json"
+    json_path.write_text(result.model_dump_json(indent=2), encoding="utf-8")
+
+    # Export raw wrapped SRT + compact transcript
+    raw_wrapped = split_segments_by_max_chars(result.segments, max_chars=max_chars_per_line)
+    srt_path = out_dir / f"{stem}.srt"
+    srt_path.write_text(segments_to_srt(raw_wrapped), encoding="utf-8")
+
+    compact_path = out_dir / f"{stem}_compact.txt"
+    compact_path.write_text(segments_to_compact_text(raw_wrapped), encoding="utf-8")
+
+    exported: dict[str, Path] = {
+        "json": json_path,
+        "srt": srt_path,
+        "compact": compact_path,
+    }
+
+    if result.proofread_segments:
+        pr_wrapped = split_segments_by_max_chars(
+            result.proofread_segments, max_chars=max_chars_per_line
+        )
+        pr_srt_path = out_dir / f"{stem}_proofread.srt"
+        pr_srt_path.write_text(segments_to_srt(pr_wrapped), encoding="utf-8")
+        pr_compact_path = out_dir / f"{stem}_proofread_compact.txt"
+        pr_compact_path.write_text(segments_to_compact_text(pr_wrapped), encoding="utf-8")
+        exported["proofread_srt"] = pr_srt_path
+        exported["proofread_compact"] = pr_compact_path
+
+    return exported
+
+
+def _cli_progress(ratio: float, message: str) -> None:
+    bar_len = 24
+    filled = int(round(max(0.0, min(ratio, 1.0)) * bar_len))
+    bar = "#" * filled + "-" * (bar_len - filled)
+    sys.stdout.write(f"\r[{bar}] {message:<55}")
+    sys.stdout.flush()
+    if ratio >= 1.0:
+        sys.stdout.write("\n")
+
+
+def _build_cli_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m core.whisper_engine",
+        description="Video_Craftsman Module 2: faster-whisper 地端轉錄與 Ollama 字幕校對 CLI",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_tr = sub.add_parser("transcribe", help="執行 faster-whisper 轉錄並輸出 JSON/SRT/精簡逐字稿")
+    p_tr.add_argument("input", help="輸入 WAV 音訊檔或影片檔路徑")
+    p_tr.add_argument("--model", default="large-v3-turbo", help="Whisper 模型名稱")
+    p_tr.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
+    p_tr.add_argument(
+        "--compute-type",
+        choices=["float16", "int8", "int8_float16", "float32"],
+        default="float16",
+    )
+    p_tr.add_argument("--language", default="zh", help="語言代碼（如 zh、en，或 auto）")
+    p_tr.add_argument("--prompt", default="", help="額外 initial_prompt 提示文字")
+    p_tr.add_argument("--no-vad", action="store_true", help="關閉 Silero VAD 過濾")
+    p_tr.add_argument("--max-chars", type=int, default=15, help="SRT 單行字數上限")
+    p_tr.add_argument("--ollama-model", default="", help="若指定模型名稱則接續執行 Ollama 校對")
+
+    p_pr = sub.add_parser("proofread", help="對既有 transcript.json 執行本地 Ollama 校對")
+    p_pr.add_argument("transcript_json", help="轉錄輸出的 *_transcript.json 路徑")
+    p_pr.add_argument("--ollama-model", default=DEFAULT_OLLAMA_MODELS[0], help="Ollama 模型名稱")
+    p_pr.add_argument("--max-chars", type=int, default=15, help="單行字數上限")
+    p_pr.add_argument("--keep-stutter", action="store_true", help="保留口吃（僅標記不刪除）")
+
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = _build_cli_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command == "transcribe":
+            prompt = build_initial_prompt(DEFAULT_GLOSSARY_TERMS, args.prompt)
+            result = transcribe_media(
+                input_path=args.input,
+                model_name=args.model,
+                device=args.device,
+                compute_type=args.compute_type,
+                language=args.language,
+                initial_prompt=prompt,
+                vad_filter=not args.no_vad,
+                progress_callback=_cli_progress,
+            )
+            if args.ollama_model:
+                result.proofread_model = args.ollama_model
+                result.proofread_segments = proofread_with_ollama(
+                    result.segments,
+                    model=args.ollama_model,
+                    glossary_terms=DEFAULT_GLOSSARY_TERMS,
+                    max_chars_per_line=args.max_chars,
+                    progress_callback=_cli_progress,
+                )
+            files = export_transcript_outputs(result, max_chars_per_line=args.max_chars)
+            print("\n輸出檔案：")
+            for k, path in files.items():
+                print(f"  - {k}: {path}")
+        elif args.command == "proofread":
+            jpath = clean_user_path(args.transcript_json).resolve()
+            result = TranscriptResult.model_validate_json(jpath.read_text(encoding="utf-8"))
+            result.proofread_model = args.ollama_model
+            result.proofread_segments = proofread_with_ollama(
+                result.segments,
+                model=args.ollama_model,
+                glossary_terms=DEFAULT_GLOSSARY_TERMS,
+                max_chars_per_line=args.max_chars,
+                remove_stutter=not args.keep_stutter,
+                progress_callback=_cli_progress,
+            )
+            files = export_transcript_outputs(result, max_chars_per_line=args.max_chars)
+            print("\n校對完成，輸出檔案：")
+            for k, path in files.items():
+                print(f"  - {k}: {path}")
+        return 0
+    except Exception as exc:
+        print(f"\n[錯誤] {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
