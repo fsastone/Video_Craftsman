@@ -1,11 +1,11 @@
 """Module 3 (Part A): Gemini File API video analysis with Structured Output (EditSegment).
 
 Supports:
-- Static 1 FPS mode & Agentic (higher FPS + reasoning) mode
-- Optional compact timestamp transcript from Module 2
-- A/B multi-configuration batch analysis reusing a single uploaded Gemini file
-- Standalone CLI:
-    python -m core.gemini_analyzer analyze <proxy.mp4> --original <orig.mp4> --mode static_1fps --export-xml
+- Native server-side Agentic video processing (MediaProcessing.AGENTIC, dynamic on-demand reading)
+- Static 1 FPS (fast uniform scan) & Static 2 FPS + Reasoning (dense high-detail scan)
+- Standard vs. Flex service tier (50% cost reduction for background/batch workloads)
+- Real-time pre-call Token & USD/TWD cost estimation for single or batch videos
+- A/B multi-configuration analysis reusing a single uploaded Gemini file
 """
 
 from __future__ import annotations
@@ -31,22 +31,39 @@ from core.config import (
 from core.ffmpeg_tools import probe_media
 from core.xml_exporter import EditSegment, export_premiere_xml
 
-AnalysisMode = Literal["static_1fps", "agentic"]
+AnalysisMode = Literal["agentic", "static_1fps", "static_2fps_reasoning"]
+ServiceTierOption = Literal["standard", "flex"]
 ProgressCallback = Callable[[float, str], None]
 
+# Primary models ordered by user preference & current pricing sweet-spot
 GEMINI_MODEL_OPTIONS: list[str] = [
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-3-flash-preview",
-    "gemini-2.5-pro",
+    "gemini-3.8-flash",       # Primary flagship Flash (discounted $0.75/$3.75 through 2026-12-31)
+    "gemini-3.5-flash-lite",  # Secondary lightweight model ($0.30/$2.50) for quick/bulk tasks
+    "gemini-4-hydrogen",      # Next-gen Gemini 4 ($1.50/$7.50)
+    "gemini-4-helium",        # New Gemini 4 lightweight variant
+    "gemini-3.1-flash-lite",  # Low-cost Lite ($0.25/$1.50)
+    "gemini-2.5-flash",       # Stable legacy fallback
 ]
 
+# Standard Paid Tier pricing in USD per 1M tokens (from Gemini Developer API pricing.md)
+# Note: gemini-3.8-flash promotional rate through 2026-12-31 is $0.75/$3.75 ($1.50/$7.50 from 2027-01-01).
+MODEL_PRICING_PER_1M: dict[str, dict[str, object]] = {
+    "gemini-3.8-flash": {"input": 0.75, "output": 3.75, "note": "2026/12/31 前特價（2027 起 $1.50/$7.50）"},
+    "gemini-3.5-flash-lite": {"input": 0.30, "output": 2.50, "note": "全模態統一計價，小任務首選"},
+    "gemini-4-hydrogen": {"input": 1.50, "output": 7.50, "note": "Gemini 4 主力代理模型"},
+    "gemini-4-helium": {"input": 0.50, "output": 3.00, "note": "新釋出模型（預估參考價）"},
+    "gemini-3.1-flash-lite": {"input": 0.25, "output": 1.50, "note": "超低價輕量版（音訊 $0.50）"},
+    "gemini-2.5-flash": {"input": 0.30, "output": 2.50, "note": "2.5 穩定版"},
+}
+
+USD_TO_TWD = 32.5
+
 DEFAULT_PROMPT_TEMPLATES: dict[str, str] = {
-    "徒手整復精華（1 分鐘內、手部特寫為主）": (
-        "請針對這支徒手整復教學影片進行剪輯標記：\n"
-        "1. 優先挑選最精華的「手部特寫與關鍵施力手法」標記為 keep_key_technique（目標精華總長控制在 60 秒內）。\n"
+    "實作精華（1 分鐘內、手部特寫為主）": (
+        "請針對這支實作教學影片進行剪輯標記：\n"
+        "1. 優先挑選最精華的「手部特寫與關鍵操作手法」標記為 keep_key_technique（目標精華總長控制在 60 秒內）。\n"
         "2. 將講者明顯口吃、重複語句、換手空檔、過長停頓或鏡頭遮擋處標記為 cut_stutter_repeat。\n"
-        "3. 若畫面重要但口語模糊，或口語正確但手部角度偏暗不確定是否保留，標記為 review_uncertain。"
+        "3. 若畫面重要但口語模糊，或口語正確但畫面角度不佳不確定是否保留，標記為 review_uncertain。"
     ),
     "完整教學去蕪存菁（保留全步驟、僅刪口吃）": (
         "請保留所有完整的教學步驟與重要示範（keep_key_technique），\n"
@@ -54,7 +71,7 @@ DEFAULT_PROMPT_TEMPLATES: dict[str, str] = {
         "有疑慮的過渡片段標記為 review_uncertain。"
     ),
     "動作細節審查（細粒度標記）": (
-        "請以細粒度時間軸檢視影片：清楚呈現解剖位置與施力方向的手部示範標記為 keep_key_technique；\n"
+        "請以細粒度時間軸檢視影片：清楚呈現操作位置與施力方向的手部示範標記為 keep_key_technique；\n"
         "口語結巴、重複詞彙、失焦或停頓超過 2 秒處標記為 cut_stutter_repeat；\n"
         "需要剪輯師再次確認畫面或字幕對齊的區間標記為 review_uncertain。"
     ),
@@ -82,6 +99,7 @@ class AnalysisRun(BaseModel):
     created_at: str
     model: str
     mode: AnalysisMode
+    service_tier: ServiceTierOption = "standard"
     original_video_path: str
     proxy_video_path: str
     video_duration_sec: float = 0.0
@@ -91,6 +109,87 @@ class AnalysisRun(BaseModel):
     segments: list[EditSegment] = Field(default_factory=list)
     elapsed_sec: float = 0.0
     token_usage: dict[str, int] = Field(default_factory=dict)
+    estimated_cost_usd: float = 0.0
+
+
+def estimate_cost_from_tokens(
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    service_tier: ServiceTierOption = "standard",
+) -> float:
+    """Compute exact USD cost for given token counts and service tier."""
+    pricing = MODEL_PRICING_PER_1M.get(model, {"input": 0.75, "output": 3.75})
+    in_rate = float(pricing["input"])
+    out_rate = float(pricing["output"])
+    multiplier = 0.5 if service_tier == "flex" else 1.0
+    usd = ((input_tokens / 1_000_000) * in_rate + (output_tokens / 1_000_000) * out_rate) * multiplier
+    return round(usd, 6)
+
+
+def estimate_analysis_cost(
+    durations_sec: list[float],
+    model: str,
+    mode: AnalysisMode,
+    service_tier: ServiceTierOption = "standard",
+    transcript_chars: int = 0,
+) -> dict[str, object]:
+    """Estimate input/output tokens and USD/TWD cost for single or batch videos before API call.
+
+    Token-per-second rates are calibrated from empirical Gemini video measurements:
+    - Static 1 FPS (LOW): ~100 tokens/sec (video ~68/s + audio ~32/s)
+    - Static 2 FPS + Reasoning (MEDIUM): ~168 tokens/sec + ~1,500 thinking/output tokens per video
+    - Agentic (dynamic on-demand): variable; typically 35%–70% of static tokens (even lower on long sparse videos)
+    """
+    n_videos = max(1, len(durations_sec))
+    total_sec = sum(max(0.0, d) for d in durations_sec)
+
+    base_prompt_tokens = 450 * n_videos + int(round(transcript_chars * 1.4))
+
+    if mode == "static_1fps":
+        video_tokens_low = int(total_sec * 95)
+        video_tokens_high = int(total_sec * 110)
+        out_tokens = 550 * n_videos
+    elif mode == "static_2fps_reasoning":
+        video_tokens_low = int(total_sec * 160)
+        video_tokens_high = int(total_sec * 185)
+        out_tokens = 2000 * n_videos
+    else:  # native agentic dynamic on-demand
+        # Dynamic reading ranges from very sparse (~25 tok/s, ~80%+ savings) up to dense (~85 tok/s)
+        video_tokens_low = int(total_sec * 30)
+        video_tokens_high = int(total_sec * 90)
+        out_tokens = 1200 * n_videos
+
+    in_low = base_prompt_tokens + video_tokens_low
+    in_high = base_prompt_tokens + video_tokens_high
+    in_mid = (in_low + in_high) // 2
+
+    std_low = estimate_cost_from_tokens(model, in_low, out_tokens, "standard")
+    std_high = estimate_cost_from_tokens(model, in_high, out_tokens, "standard")
+    std_mid = estimate_cost_from_tokens(model, in_mid, out_tokens, "standard")
+
+    eff_low = estimate_cost_from_tokens(model, in_low, out_tokens, service_tier)
+    eff_high = estimate_cost_from_tokens(model, in_high, out_tokens, service_tier)
+    eff_mid = estimate_cost_from_tokens(model, in_mid, out_tokens, service_tier)
+
+    pricing_meta = MODEL_PRICING_PER_1M.get(model, {"input": 0.75, "output": 3.75, "note": "參考價"})
+    return {
+        "video_count": len(durations_sec),
+        "total_duration_sec": round(total_sec, 1),
+        "input_tokens_low": in_low,
+        "input_tokens_high": in_high,
+        "input_tokens_mid": in_mid,
+        "output_tokens_est": out_tokens,
+        "standard_usd_mid": std_mid,
+        "effective_usd_low": eff_low,
+        "effective_usd_high": eff_high,
+        "effective_usd_mid": eff_mid,
+        "effective_twd_mid": round(eff_mid * USD_TO_TWD, 2),
+        "effective_twd_low": round(eff_low * USD_TO_TWD, 2),
+        "effective_twd_high": round(eff_high * USD_TO_TWD, 2),
+        "service_tier": service_tier,
+        "pricing_note": str(pricing_meta.get("note", "")),
+    }
 
 
 def _get_client(api_key: Optional[str] = None) -> genai.Client:
@@ -149,16 +248,16 @@ def _build_analysis_prompt(
     transcript_text: str,
     mode: AnalysisMode,
 ) -> str:
-    mode_note = (
-        "分析模式：Agentic 精細視聽交叉審查。請特別留意手部動作起迄、鏡頭特寫清晰度，並與逐字稿時間軸交叉驗證口吃與停頓。"
-        if mode == "agentic"
-        else "分析模式：Static 1 FPS 快速結構掃描。請穩定標記主要手法段落、明顯口吃與停頓區間。"
-    )
+    mode_notes = {
+        "agentic": "分析模式：原生 Agentic 動態按需讀取。請先快速掌握全片結構，並對關鍵手部操作與口吃切換點進行精確檢視。",
+        "static_1fps": "分析模式：Static 1 FPS 均勻掃描。請穩定標記主要手法段落、明顯口吃與停頓區間。",
+        "static_2fps_reasoning": "分析模式：Static 2 FPS 高密度＋深度推理。請細粒度交叉比對畫面動作起迄與逐字稿口吃停頓。",
+    }
 
     parts = [
-        "你是一位資深的台灣教學影片剪輯指導（專精徒手整復與實作課程）。",
+        "你是一位資深的台灣教學影片剪輯指導（專精實作教學課程）。",
         f"影片總長度約為 {duration_sec:.1f} 秒（所有 start_sec 與 end_sec 必須落在 0.0 到 {duration_sec:.1f} 之間，且 start_sec < end_sec）。",
-        mode_note,
+        mode_notes.get(mode, ""),
         "標籤定義（label 僅限以下三種）：",
         '- "keep_key_technique"：核心手法重點、關鍵手部特寫或重要操作步驟（Premiere 綠色標記）',
         '- "cut_stutter_repeat"：口吃、重複詞句、無意義停頓、鏡頭遮擋或可刪除區間（Premiere 紅色標記）',
@@ -220,7 +319,8 @@ def analyze_video(
     proxy_video_path: str | Path,
     original_video_path: str | Path,
     model: str = GEMINI_MODEL_OPTIONS[0],
-    mode: AnalysisMode = "static_1fps",
+    mode: AnalysisMode = "agentic",
+    service_tier: ServiceTierOption = "standard",
     prompt_instruction: str = "",
     transcript_text: str = "",
     api_key: Optional[str] = None,
@@ -258,38 +358,52 @@ def analyze_video(
             )
         )
 
+        tier_tag = "｜Flex 半價" if service_tier == "flex" else ""
         if progress_callback:
-            progress_callback(0.45, f"呼叫 {model}（{mode}）分析影片中...")
+            progress_callback(0.45, f"呼叫 {model}（{mode}{tier_tag}）分析影片中...")
 
-        fps_val = 2.0 if mode == "agentic" else 1.0
-        media_res = (
-            types.MediaResolution.MEDIA_RESOLUTION_MEDIUM
-            if mode == "agentic"
-            else types.MediaResolution.MEDIA_RESOLUTION_LOW
+        file_data = types.FileData(
+            file_uri=file_ref.uri,
+            mime_type=file_ref.mime_type or "video/mp4",
         )
 
-        video_part = types.Part(
-            file_data=types.FileData(
-                file_uri=file_ref.uri,
-                mime_type=file_ref.mime_type or "video/mp4",
-            ),
-            video_metadata=types.VideoMetadata(fps=fps_val),
-        )
+        config_kwargs: dict[str, object] = {
+            "response_mime_type": "application/json",
+            "response_schema": AnalysisOutput,
+            "temperature": 0.2,
+        }
+        if service_tier == "flex":
+            config_kwargs["service_tier"] = types.ServiceTier.FLEX
+
+        if mode == "agentic":
+            # Native Gemini server-side Agentic Video Processing (dynamic on-demand frame sampling)
+            video_part = types.Part(
+                file_data=file_data,
+                media_processing=types.MediaProcessing.AGENTIC,
+            )
+        elif mode == "static_1fps":
+            video_part = types.Part(
+                file_data=file_data,
+                media_processing=types.MediaProcessing.STATIC,
+                video_metadata=types.VideoMetadata(fps=1.0),
+            )
+            config_kwargs["media_resolution"] = types.MediaResolution.MEDIA_RESOLUTION_LOW
+        else:  # static_2fps_reasoning
+            video_part = types.Part(
+                file_data=file_data,
+                media_processing=types.MediaProcessing.STATIC,
+                video_metadata=types.VideoMetadata(fps=2.0),
+            )
+            config_kwargs["media_resolution"] = types.MediaResolution.MEDIA_RESOLUTION_MEDIUM
+            if "lite" not in model.lower():
+                config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=2048)
+
         prompt_text = _build_analysis_prompt(
             instruction=instruction,
             duration_sec=duration_sec,
             transcript_text=transcript_text,
             mode=mode,
         )
-
-        config_kwargs: dict[str, object] = {
-            "response_mime_type": "application/json",
-            "response_schema": AnalysisOutput,
-            "media_resolution": media_res,
-            "temperature": 0.2,
-        }
-        if mode == "agentic" and "lite" not in model.lower():
-            config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=2048)
 
         try:
             response = client.models.generate_content(
@@ -298,17 +412,24 @@ def analyze_video(
                 config=types.GenerateContentConfig(**config_kwargs),
             )
         except Exception as first_exc:
-            # Graceful fallback if selected model rejects thinking_config or media_resolution
-            if "thinking" in str(first_exc).lower() or "media_resolution" in str(first_exc).lower():
-                fallback_kwargs = {
+            err_l = str(first_exc).lower()
+            # Graceful fallback if model rejects media_processing / thinking_config / media_resolution
+            if any(k in err_l for k in ("media_processing", "agentic", "thinking", "media_resolution")):
+                fallback_part = types.Part(
+                    file_data=file_data,
+                    video_metadata=types.VideoMetadata(fps=1.0),
+                )
+                fallback_cfg: dict[str, object] = {
                     "response_mime_type": "application/json",
                     "response_schema": AnalysisOutput,
                     "temperature": 0.2,
                 }
+                if service_tier == "flex":
+                    fallback_cfg["service_tier"] = types.ServiceTier.FLEX
                 response = client.models.generate_content(
                     model=model,
-                    contents=[video_part, prompt_text],
-                    config=types.GenerateContentConfig(**fallback_kwargs),
+                    contents=[fallback_part, prompt_text],
+                    config=types.GenerateContentConfig(**fallback_cfg),
                 )
             else:
                 raise
@@ -327,13 +448,26 @@ def analyze_video(
 
         segments = _normalize_segments(output.segments, duration_sec)
         elapsed = round(time.perf_counter() - t0, 2)
-        run_id = datetime.now().strftime("%Y%m%d_%H%M%S") + f"_{model.replace('.', '_')}_{mode}"
+        usage = _extract_token_usage(response)
+        out_tok = usage.get("candidates_token_count", 0) + usage.get("thoughts_token_count", 0)
+        prompt_tok = usage.get("prompt_token_count", 0)
+        total_tok = usage.get("total_token_count", 0)
+        # In native AGENTIC mode, server-side tool_response video frames count inside total_token_count
+        in_tok = max(prompt_tok, total_tok - out_tok) if total_tok > 0 else prompt_tok
+        actual_cost = estimate_cost_from_tokens(model, in_tok, out_tok, service_tier)
+
+        tier_suffix = "_flex" if service_tier == "flex" else ""
+        run_id = (
+            datetime.now().strftime("%Y%m%d_%H%M%S")
+            + f"_{model.replace('.', '_')}_{mode}{tier_suffix}"
+        )
 
         run = AnalysisRun(
             run_id=run_id,
             created_at=datetime.now().isoformat(timespec="seconds"),
             model=model,
             mode=mode,
+            service_tier=service_tier,
             original_video_path=str(orig_p),
             proxy_video_path=str(proxy_p),
             video_duration_sec=round(duration_sec, 3),
@@ -342,7 +476,8 @@ def analyze_video(
             summary=output.summary.strip(),
             segments=segments,
             elapsed_sec=elapsed,
-            token_usage=_extract_token_usage(response),
+            token_usage=usage,
+            estimated_cost_usd=actual_cost,
         )
 
         if progress_callback:
@@ -364,6 +499,7 @@ def run_ab_analysis(
     proxy_video_path: str | Path,
     original_video_path: str | Path,
     configs: list[tuple[str, AnalysisMode]],
+    service_tier: ServiceTierOption = "standard",
     prompt_instruction: str = "",
     transcript_text: str = "",
     api_key: Optional[str] = None,
@@ -399,6 +535,7 @@ def run_ab_analysis(
                 original_video_path=original_video_path,
                 model=model_name,
                 mode=mode_name,
+                service_tier=service_tier,
                 prompt_instruction=prompt_instruction,
                 transcript_text=transcript_text,
                 api_key=api_key,
@@ -470,7 +607,17 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_an.add_argument("--original", required=True, help="本機原始高畫質影片絕對路徑（寫入 XML 用）")
     p_an.add_argument("--transcript", default="", help="選填：模組 2 精簡時間戳逐字稿 .txt 路徑")
     p_an.add_argument("--model", default=GEMINI_MODEL_OPTIONS[0], help="Gemini 模型名稱")
-    p_an.add_argument("--mode", choices=["static_1fps", "agentic"], default="static_1fps")
+    p_an.add_argument(
+        "--mode",
+        choices=["agentic", "static_1fps", "static_2fps_reasoning"],
+        default="agentic",
+    )
+    p_an.add_argument(
+        "--tier",
+        choices=["standard", "flex"],
+        default="standard",
+        help="計費層級（flex 可享 50%% 折扣，回應時間約 1~15 分鐘）",
+    )
     p_an.add_argument("--prompt", default="", help="自訂剪輯 Prompt 指示")
     p_an.add_argument("--export-xml", action="store_true", help="分析完成後直接匯出 Premiere Pro XML")
     p_an.add_argument("--auto-cut", action="store_true", help="匯出 XML 時同時生成 AI_Auto_Cut_Preview")
@@ -489,6 +636,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 original_video_path=args.original,
                 model=args.model,
                 mode=args.mode,
+                service_tier=args.tier,
                 prompt_instruction=args.prompt,
                 transcript_text=transcript_text,
                 progress_callback=_cli_progress,
@@ -496,7 +644,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             json_out = save_analysis_run(run)
             print(f"\n分析 JSON 已儲存：{json_out}")
             print(f"總結：{run.summary}")
-            print(f"標記區間數：{len(run.segments)}（耗時 {run.elapsed_sec}s）")
+            print(
+                f"標記區間數：{len(run.segments)}｜耗時：{run.elapsed_sec}s｜"
+                f"Tokens：{run.token_usage}｜預估花費：${run.estimated_cost_usd:.5f} USD"
+            )
 
             if args.export_xml:
                 xml_out = export_premiere_xml(

@@ -8,6 +8,7 @@ Can be imported by Streamlit UI or run independently via CLI:
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import os
 import re
@@ -22,7 +23,6 @@ import requests
 from pydantic import BaseModel, Field
 
 from core.config import (
-    DEFAULT_GLOSSARY_TERMS,
     DEFAULT_OLLAMA_MODELS,
     OUTPUTS_DIR,
     VIDEO_EXTENSIONS,
@@ -30,6 +30,7 @@ from core.config import (
     ensure_workspace_dirs,
     get_ffmpeg_path,
     get_ollama_base_url,
+    load_local_glossary,
 )
 from core.ffmpeg_tools import extract_whisper_audio
 
@@ -330,8 +331,8 @@ def build_initial_prompt(
     glossary_terms: Optional[list[str]] = None,
     custom_prompt: str = "",
 ) -> str:
-    """Build Whisper initial_prompt combining Traditional Chinese guidance and glossary terms."""
-    parts: list[str] = ["以下是繁體中文徒手整復教學影片的逐字稿。"]
+    """Build Whisper initial_prompt combining Traditional Chinese guidance and local glossary terms."""
+    parts: list[str] = ["以下是繁體中文教學影片的逐字稿。"]
     terms = [t.strip() for t in (glossary_terms or []) if t.strip()]
     if terms:
         parts.append("常用專有名詞：" + "、".join(terms) + "。")
@@ -340,8 +341,26 @@ def build_initial_prompt(
     return " ".join(parts)
 
 
-def _load_audio_float32_16k(audio_path: Path) -> np.ndarray:
+def _normalize_quiet_audio(audio: np.ndarray, target_rms_db: float = -22.0, max_peak: float = 0.90) -> np.ndarray:
+    """Gently boost quiet speech recordings without clipping, improving VAD & Whisper stability."""
+    if audio.size == 0:
+        return audio
+    rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64))))
+    peak = float(np.max(np.abs(audio)))
+    if rms < 1e-6 or peak < 1e-6:
+        return audio
+    target_rms = 10.0 ** (target_rms_db / 20.0)
+    if rms >= target_rms:
+        return audio
+    gain = min(target_rms / rms, max_peak / peak, 10.0)
+    if gain > 1.05:
+        return (audio * gain).astype(np.float32)
+    return audio
+
+
+def _load_audio_float32_16k(audio_path: Path, normalize: bool = True) -> np.ndarray:
     """Load audio as 16kHz mono float32 numpy array (bypasses PyAV compatibility issues)."""
+    audio_arr: Optional[np.ndarray] = None
     if audio_path.suffix.lower() == ".wav":
         try:
             with wave.open(str(audio_path), "rb") as wf:
@@ -351,38 +370,41 @@ def _load_audio_float32_16k(audio_path: Path) -> np.ndarray:
                     and wf.getsampwidth() == 2
                 ):
                     raw = wf.readframes(wf.getnframes())
-                    return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                    audio_arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
         except wave.Error:
             pass
 
-    ffmpeg = get_ffmpeg_path()
-    if not ffmpeg:
-        raise WhisperEngineError("找不到 ffmpeg，無法解碼非 16kHz 單聲道 WAV 的音訊檔。")
+    if audio_arr is None:
+        ffmpeg = get_ffmpeg_path()
+        if not ffmpeg:
+            raise WhisperEngineError("找不到 ffmpeg，無法解碼非 16kHz 單聲道 WAV 的音訊檔。")
 
-    cmd = [
-        str(ffmpeg),
-        "-nostdin",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-i",
-        str(audio_path),
-        "-f",
-        "f32le",
-        "-acodec",
-        "pcm_f32le",
-        "-ac",
-        "1",
-        "-ar",
-        "16000",
-        "pipe:1",
-    ]
-    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    res = subprocess.run(cmd, capture_output=True, creationflags=creationflags, check=False)
-    if res.returncode != 0:
-        err = res.stderr.decode("utf-8", errors="replace").strip()
-        raise WhisperEngineError(f"FFmpeg 音訊解碼失敗：{err}")
-    return np.frombuffer(res.stdout, dtype=np.float32).copy()
+        cmd = [
+            str(ffmpeg),
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(audio_path),
+            "-f",
+            "f32le",
+            "-acodec",
+            "pcm_f32le",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "pipe:1",
+        ]
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        res = subprocess.run(cmd, capture_output=True, creationflags=creationflags, check=False)
+        if res.returncode != 0:
+            err = res.stderr.decode("utf-8", errors="replace").strip()
+            raise WhisperEngineError(f"FFmpeg 音訊解碼失敗：{err}")
+        audio_arr = np.frombuffer(res.stdout, dtype=np.float32).copy()
+
+    return _normalize_quiet_audio(audio_arr) if normalize else audio_arr
 
 
 def transcribe_media(
@@ -394,6 +416,9 @@ def transcribe_media(
     initial_prompt: str = "",
     vad_filter: bool = True,
     beam_size: int = 5,
+    condition_on_previous_text: bool = False,
+    repetition_penalty: float = 1.08,
+    hallucination_silence_threshold: Optional[float] = 1.5,
     progress_callback: Optional[ProgressCallback] = None,
 ) -> TranscriptResult:
     """Transcribe an audio (.wav) or video file using faster-whisper with word_timestamps=True."""
@@ -454,7 +479,7 @@ def transcribe_media(
     prompt_arg = initial_prompt.strip() or None
 
     try:
-        audio_array = _load_audio_float32_16k(audio_path)
+        audio_array = _load_audio_float32_16k(audio_path, normalize=True)
         seg_iter, info = model.transcribe(
             audio_array,
             language=lang_arg,
@@ -462,6 +487,9 @@ def transcribe_media(
             word_timestamps=True,
             vad_filter=vad_filter,
             beam_size=beam_size,
+            condition_on_previous_text=condition_on_previous_text,
+            repetition_penalty=repetition_penalty,
+            hallucination_silence_threshold=hallucination_silence_threshold,
         )
         total_duration = float(getattr(info, "duration", 0.0) or 0.0)
         detected_lang = str(getattr(info, "language", lang_arg or "unknown"))
@@ -499,6 +527,13 @@ def transcribe_media(
                 )
     except Exception as exc:
         raise WhisperEngineError(f"Whisper 轉錄過程發生錯誤：{exc}") from exc
+    finally:
+        # Release GPU VRAM immediately so local Ollama models (e.g. Qwen/Gemma) have full VRAM
+        try:
+            del model
+        except UnboundLocalError:
+            pass
+        gc.collect()
 
     if progress_callback:
         progress_callback(1.0, f"轉錄完成！共 {len(segments)} 段逐字稿。")
@@ -519,70 +554,92 @@ def transcribe_media(
 
 def proofread_with_ollama(
     segments: list[TranscriptSegment],
-    model: str = DEFAULT_OLLAMA_MODELS[0],
+    model: str,
     glossary_terms: Optional[list[str]] = None,
     max_chars_per_line: int = 15,
     remove_stutter: bool = True,
     base_url: Optional[str] = None,
-    batch_size: int = 15,
-    timeout_sec: int = 120,
+    batch_size: int = 10,
+    timeout_sec: int = 180,
     progress_callback: Optional[ProgressCallback] = None,
 ) -> list[TranscriptSegment]:
-    """Proofread segments via local Ollama /api/chat: fix terminology, remove stutters, wrap lines."""
+    """Proofread segments via local Ollama /api/chat using strict JSON Schema.
+
+    Pre-splits long Whisper segments using word timestamps first, then asks Ollama to
+    proofread each numbered sentence 1-to-1 (preserving exact original timestamps and
+    preventing 4B/9B models from summarizing away content or breaking JSON syntax).
+    """
     if not segments:
         return []
 
+    # Pre-split long Whisper paragraphs into short sentence chunks using word_timestamps
+    unit_segments = split_segments_by_max_chars(
+        segments,
+        max_chars=max(max_chars_per_line + 8, 22),
+    )
+    if not unit_segments:
+        return []
+
     url = f"{(base_url or get_ollama_base_url()).rstrip('/')}/api/chat"
-    terms = [t.strip() for t in (glossary_terms or DEFAULT_GLOSSARY_TERMS) if t.strip()]
+    terms = [t.strip() for t in (glossary_terms if glossary_terms is not None else load_local_glossary()) if t.strip()]
     terms_str = "、".join(terms) if terms else "（無特別指定）"
 
     stutter_rule = (
-        "2. 刪除口吃、無意義重複字與贅詞（例如「那個、呃、就是就是」），讓教學語句流暢自然。"
+        "2. 刪除明顯口吃、無意義重複字與贅詞（例如「那個、呃、就是就是」），但不可省略任何教學步驟或改寫成摘要。"
         if remove_stutter
-        else "2. 保留講者原口語習慣，但以括號標記明顯口吃重複處。"
+        else "2. 保留講者原口語習慣，僅修正錯別字。"
     )
 
     system_prompt = (
-        "你是專業的台灣繁體中文教學影片字幕校對員（專精徒手整復、解剖與物理治療領域）。\n"
-        "請針對使用者提供的字幕 JSON 陣列逐條校對，嚴格遵守以下規則：\n"
-        f"1. 全部使用台灣繁體中文，並依專有名詞清單修正同音錯別字：{terms_str}\n"
+        "你是台灣繁體中文教學影片字幕校對員。\n"
+        "請逐條校對使用者提供的字幕清單，嚴格遵守以下規則：\n"
+        f"1. 全部使用台灣繁體中文，依提供的專有名詞清單修正同音錯別字：{terms_str}\n"
         f"{stutter_rule}\n"
-        f"3. 斷句整理：每條字幕文字長度盡量不超過 {max_chars_per_line} 個字；若原句過長可拆分為多條，並按字數比例合理分配在原本的 start 與 end 時間區間內。\n"
-        "4. 不可憑空捏造內容，也不可遺漏任何段落的資訊。\n"
-        '5. 必須回傳合法 JSON 物件，格式為：{"segments": [{"start": 0.0, "end": 2.5, "text": "校對後文字"}]}'
+        "3. 嚴格維持一對一對應：輸入有幾條，輸出 items 就必須有幾條，且 index 編號完全一致（若某條全是無意義語助詞可輸出空字串）。\n"
+        f"4. 保持自然語意斷句，每條精簡流暢（目標每條不超過 {max_chars_per_line} 字，若無法壓縮則以語意完整優先）。"
     )
 
+    response_schema = {
+        "type": "object",
+        "properties": {
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "index": {"type": "integer"},
+                        "text": {"type": "string"},
+                    },
+                    "required": ["index", "text"],
+                },
+            }
+        },
+        "required": ["items"],
+    }
+
     corrected_all: list[TranscriptSegment] = []
-    total_batches = (len(segments) + batch_size - 1) // batch_size
+    total_batches = (len(unit_segments) + batch_size - 1) // batch_size
 
     for batch_idx in range(total_batches):
-        batch = segments[batch_idx * batch_size : (batch_idx + 1) * batch_size]
+        batch = unit_segments[batch_idx * batch_size : (batch_idx + 1) * batch_size]
         if progress_callback:
             progress_callback(
                 batch_idx / total_batches,
                 f"Ollama ({model}) 校對第 {batch_idx + 1}/{total_batches} 批字幕...",
             )
 
-        payload_items = [
-            {
-                "index": s.index,
-                "start": round(s.start, 3),
-                "end": round(s.end, 3),
-                "text": s.text,
-            }
-            for s in batch
-        ]
-
+        payload_items = [{"index": s.index, "text": s.text} for s in batch]
         body = {
             "model": model,
             "stream": False,
-            "format": "json",
-            "options": {"temperature": 0.1},
+            "think": False,
+            "format": response_schema,
+            "options": {"temperature": 0.1, "num_ctx": 8192},
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {
                     "role": "user",
-                    "content": "請校對以下字幕陣列並輸出 JSON：\n"
+                    "content": "請逐條校對以下字幕並依 schema 輸出 JSON：\n"
                     + json.dumps(payload_items, ensure_ascii=False),
                 },
             ],
@@ -592,24 +649,27 @@ def proofread_with_ollama(
             resp = requests.post(url, json=body, timeout=timeout_sec)
             resp.raise_for_status()
             data = resp.json()
-            content = data.get("message", {}).get("content", "")
+            content = str(data.get("message", {}).get("content", "")).strip()
             parsed = json.loads(content)
-            raw_list = parsed.get("segments", []) if isinstance(parsed, dict) else []
-            if not isinstance(raw_list, list) or not raw_list:
-                raise ValueError("Ollama 回傳的 JSON 未包含有效 segments 陣列")
+            raw_items = parsed.get("items", []) if isinstance(parsed, dict) else []
+            if not isinstance(raw_items, list):
+                raise ValueError("Ollama 回傳 JSON 未包含有效 items 陣列")
 
-            for item in raw_list:
-                txt = _clean_text(str(item.get("text", "")))
-                if not txt:
+            by_idx: dict[int, str] = {}
+            for item in raw_items:
+                if isinstance(item, dict) and "index" in item:
+                    by_idx[int(item["index"])] = _clean_text(str(item.get("text", "")))
+
+            for orig in batch:
+                new_text = by_idx.get(orig.index, orig.text)
+                if not new_text:
                     continue
-                start_v = float(item.get("start", batch[0].start))
-                end_v = float(item.get("end", max(start_v + 0.5, batch[-1].end)))
                 corrected_all.append(
                     TranscriptSegment(
                         index=len(corrected_all) + 1,
-                        start=round(max(0.0, start_v), 3),
-                        end=round(max(start_v + 0.05, end_v), 3),
-                        text=txt,
+                        start=orig.start,
+                        end=orig.end,
+                        text=new_text,
                         words=[],
                     )
                 )
@@ -622,8 +682,11 @@ def proofread_with_ollama(
                 f"解析 Ollama（{model}）校對結果失敗（第 {batch_idx + 1} 批）：{exc}"
             ) from exc
 
-    # Ensure final line length constraint is respected cleanly
-    final_segments = split_segments_by_max_chars(corrected_all, max_chars=max_chars_per_line)
+    # Gently wrap overly long lines without chopping normal short sentences
+    final_segments = split_segments_by_max_chars(
+        corrected_all,
+        max_chars=max_chars_per_line + 3,
+    )
     if progress_callback:
         progress_callback(1.0, f"Ollama 校對完成！共 {len(final_segments)} 條字幕。")
     return final_segments
@@ -723,7 +786,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     try:
         if args.command == "transcribe":
-            prompt = build_initial_prompt(DEFAULT_GLOSSARY_TERMS, args.prompt)
+            local_terms = load_local_glossary()
+            prompt = build_initial_prompt(local_terms, args.prompt)
             result = transcribe_media(
                 input_path=args.input,
                 model_name=args.model,
@@ -739,7 +803,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 result.proofread_segments = proofread_with_ollama(
                     result.segments,
                     model=args.ollama_model,
-                    glossary_terms=DEFAULT_GLOSSARY_TERMS,
+                    glossary_terms=local_terms,
                     max_chars_per_line=args.max_chars,
                     progress_callback=_cli_progress,
                 )
@@ -754,7 +818,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             result.proofread_segments = proofread_with_ollama(
                 result.segments,
                 model=args.ollama_model,
-                glossary_terms=DEFAULT_GLOSSARY_TERMS,
+                glossary_terms=load_local_glossary(),
                 max_chars_per_line=args.max_chars,
                 remove_stutter=not args.keep_stutter,
                 progress_callback=_cli_progress,

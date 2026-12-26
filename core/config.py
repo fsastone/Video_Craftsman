@@ -19,6 +19,7 @@ SAMPLES_DIR = WORKSPACE_DIR / "samples"
 PROXIES_DIR = WORKSPACE_DIR / "proxies"
 AUDIO_DIR = WORKSPACE_DIR / "audio"
 OUTPUTS_DIR = WORKSPACE_DIR / "outputs"
+GLOSSARY_FILE = WORKSPACE_DIR / "glossary.json"
 
 VIDEO_EXTENSIONS: tuple[str, ...] = (
     ".mp4",
@@ -31,37 +32,39 @@ VIDEO_EXTENSIONS: tuple[str, ...] = (
     ".webm",
 )
 
-# 徒手整復課程專有名詞預設清單（供 Phase 2 Whisper initial_prompt 與校對使用）
-DEFAULT_GLOSSARY_TERMS: list[str] = [
-    "徒手整復",
-    "筋膜放鬆",
-    "關節鬆動術",
-    "扳機點",
-    "頸椎",
-    "胸椎",
-    "腰椎",
-    "薦髂關節",
-    "骨盆前傾",
-    "骨盆後傾",
-    "肩胛骨",
-    "斜方肌",
-    "胸鎖乳突肌",
-    "提肩胛肌",
-    "豎脊肌",
-    "腰方肌",
-    "梨狀肌",
-    "髂腰肌",
-    "臀中肌",
-    "股四頭肌",
-    "髕骨上緣",
-    "滑囊",
-    "膕肌",
-    "足背屈",
-    "足蹠屈",
-    "深層按摩",
-    "被動伸展",
-    "動態評估",
-]
+# 專案內僅保留通用空範本；個人領域專有名詞請存於本機 workspace/glossary.json（已列入 .gitignore，不上傳 Git）
+DEFAULT_GLOSSARY_TERMS: list[str] = []
+
+
+def load_local_glossary() -> list[str]:
+    """Load private domain glossary terms from gitignored workspace/glossary.json."""
+    if not GLOSSARY_FILE.is_file():
+        return list(DEFAULT_GLOSSARY_TERMS)
+    try:
+        import json
+
+        data = json.loads(GLOSSARY_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("terms"), list):
+            return [str(t).strip() for t in data["terms"] if str(t).strip()]
+        if isinstance(data, list):
+            return [str(t).strip() for t in data if str(t).strip()]
+    except Exception:
+        pass
+    return list(DEFAULT_GLOSSARY_TERMS)
+
+
+def save_local_glossary(terms: list[str]) -> Path:
+    """Persist private domain glossary terms into gitignored workspace/glossary.json."""
+    import json
+
+    ensure_workspace_dirs()
+    cleaned = list(dict.fromkeys(t.strip() for t in terms if t.strip()))
+    payload = {"terms": cleaned}
+    GLOSSARY_FILE.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return GLOSSARY_FILE
 
 DEFAULT_PROXY_RESOLUTION = "480p"
 DEFAULT_PROXY_BITRATE_MBPS = 1.0
@@ -177,6 +180,8 @@ def check_ffmpeg_status() -> dict[str, object]:
     version = ""
     nvenc_available = False
     hevc_nvenc_available = False
+    av1_nvenc_available = False
+    svtav1_available = False
     vp9_available = False
 
     if ffmpeg_path:
@@ -193,7 +198,9 @@ def check_ffmpeg_status() -> dict[str, object]:
             if ver_res.returncode == 0 and ver_res.stdout:
                 first_line = ver_res.stdout.splitlines()[0].strip()
                 parts = first_line.split()
-                version = parts[2] if len(parts) >= 3 else first_line
+                raw_ver = parts[2] if len(parts) >= 3 else first_line
+                # Keep concise semver only (e.g. "8.1.1-full_build-www.gyan.dev" -> "8.1.1")
+                version = raw_ver.split("-")[0]
 
             enc_res = subprocess.run(
                 [str(ffmpeg_path), "-hide_banner", "-encoders"],
@@ -207,6 +214,8 @@ def check_ffmpeg_status() -> dict[str, object]:
             if enc_res.returncode == 0:
                 nvenc_available = "h264_nvenc" in enc_res.stdout
                 hevc_nvenc_available = "hevc_nvenc" in enc_res.stdout
+                av1_nvenc_available = "av1_nvenc" in enc_res.stdout
+                svtav1_available = "libsvtav1" in enc_res.stdout
                 vp9_available = "libvpx-vp9" in enc_res.stdout
         except Exception:
             version = "偵測失敗"
@@ -219,6 +228,8 @@ def check_ffmpeg_status() -> dict[str, object]:
         "version": version,
         "nvenc_available": nvenc_available,
         "hevc_nvenc_available": hevc_nvenc_available,
+        "av1_nvenc_available": av1_nvenc_available,
+        "svtav1_available": svtav1_available,
         "vp9_available": vp9_available,
     }
 

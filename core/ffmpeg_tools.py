@@ -40,6 +40,8 @@ VideoCodecOption = Literal[
     "libx265",
     "h264_nvenc",
     "hevc_nvenc",
+    "av1_nvenc",
+    "libsvtav1",
     "libvpx-vp9",
 ]
 
@@ -56,6 +58,8 @@ CODEC_RECOMMENDED_CRF: dict[str, tuple[int, int, int]] = {
     "libx265": (18, 26, 34),
     "h264_nvenc": (16, 24, 34),
     "hevc_nvenc": (18, 26, 36),
+    "av1_nvenc": (20, 28, 40),
+    "libsvtav1": (20, 32, 44),
     "libvpx-vp9": (18, 31, 42),
 }
 
@@ -265,7 +269,7 @@ def _build_nvenc_args(
     src: Path,
     info: MediaInfo,
     target_height: Optional[int],
-    video_codec: Literal["h264_nvenc", "hevc_nvenc"],
+    video_codec: Literal["h264_nvenc", "hevc_nvenc", "av1_nvenc"],
     rate_args: list[str],
     audio_args: list[str],
     dst: Path,
@@ -570,18 +574,28 @@ def custom_transcode(
     video_bitrate_mbps: float = 2.0,
     speed_preset: str = "fast",
     use_cuda_hwaccel: bool = True,
+    vp9_deadline: Literal["good", "realtime", "best"] = "good",
+    vp9_row_mt: bool = True,
     audio_mono: bool = False,
     audio_bitrate_kbps: int = 128,
     progress_callback: Optional[ProgressCallback] = None,
 ) -> Path:
-    """General-purpose FFmpeg transcoding supporting H.264, H.265, NVENC (CUDA), and VP9 (WebM)."""
+    """General-purpose FFmpeg transcoding supporting H.264, H.265, AV1 (GPU/CPU), NVENC, and VP9."""
     ensure_workspace_dirs()
     src = _validate_input_file(input_path)
     info = probe_media(src)
 
     if resolution not in RESOLUTION_HEIGHT_MAP:
         raise ValueError(f"不支援的解析度選項：{resolution}")
-    valid_codecs = {"libx264", "libx265", "h264_nvenc", "hevc_nvenc", "libvpx-vp9"}
+    valid_codecs = {
+        "libx264",
+        "libx265",
+        "h264_nvenc",
+        "hevc_nvenc",
+        "av1_nvenc",
+        "libsvtav1",
+        "libvpx-vp9",
+    }
     if video_codec not in valid_codecs:
         raise ValueError(f"不支援的編碼器：{video_codec}")
 
@@ -590,6 +604,8 @@ def custom_transcode(
         "libx265": "h265",
         "h264_nvenc": "h264_nvenc",
         "hevc_nvenc": "h265_nvenc",
+        "av1_nvenc": "av1_nvenc",
+        "libsvtav1": "av1_cpu",
         "libvpx-vp9": "vp9",
     }[video_codec]
     ext = ".webm" if video_codec == "libvpx-vp9" else ".mp4"
@@ -614,8 +630,8 @@ def custom_transcode(
     else:
         audio_args = ["-an"]
 
-    # Branch 1: NVIDIA NVENC (H.264 / HEVC) with optional full CUDA GPU decode + scale_cuda
-    if video_codec in {"h264_nvenc", "hevc_nvenc"}:
+    # Branch 1: NVIDIA NVENC (H.264 / HEVC / AV1) with optional full CUDA GPU decode + scale_cuda
+    if video_codec in {"h264_nvenc", "hevc_nvenc", "av1_nvenc"}:
         nvenc_preset = speed_preset if speed_preset in {"p1", "p2", "p3", "p4", "p5", "p6", "p7"} else "p4"
         if rate_mode == "crf":
             rate_args = ["-rc", "vbr", "-cq", str(crf), "-b:v", "0"]
@@ -671,7 +687,7 @@ def custom_transcode(
             )
             return dst
 
-    # Branch 2: CPU software encoders (libx264, libx265, libvpx-vp9)
+    # Branch 2: CPU software encoders (libx264, libx265, libsvtav1, libvpx-vp9)
     args: list[str] = ["-i", str(src)]
     scale_vf = _scale_filter_for_height(target_h)
     if scale_vf:
@@ -682,13 +698,32 @@ def custom_transcode(
     if video_codec == "libvpx-vp9":
         # VP9 CRF requires -b:v 0; -row-mt 1 unlocks multi-core CPU scaling
         cpu_used = speed_preset if speed_preset in {"0", "1", "2", "3", "4", "5"} else "2"
-        args.extend(["-row-mt", "1", "-deadline", "good", "-cpu-used", cpu_used])
+        deadline = vp9_deadline if vp9_deadline in {"good", "realtime", "best"} else "good"
+        args.extend(
+            [
+                "-row-mt",
+                "1" if vp9_row_mt else "0",
+                "-deadline",
+                deadline,
+                "-cpu-used",
+                cpu_used,
+            ]
+        )
         if rate_mode == "crf":
             args.extend(["-crf", str(crf), "-b:v", "0"])
         else:
             bitrate_k = int(round(max(0.3, video_bitrate_mbps) * 1000))
             args.extend(["-b:v", f"{bitrate_k}k"])
         args.extend(["-pix_fmt", "yuv420p", *audio_args, str(dst)])
+    elif video_codec == "libsvtav1":
+        svt_preset = speed_preset if speed_preset in {str(i) for i in range(2, 13)} else "6"
+        args.extend(["-preset", svt_preset])
+        if rate_mode == "crf":
+            args.extend(["-crf", str(crf)])
+        else:
+            bitrate_k = int(round(max(0.3, video_bitrate_mbps) * 1000))
+            args.extend(["-b:v", f"{bitrate_k}k"])
+        args.extend(["-pix_fmt", "yuv420p", *audio_args, "-movflags", "+faststart", str(dst)])
     else:
         valid_x_presets = {"ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower"}
         x_preset = speed_preset if speed_preset in valid_x_presets else ("medium" if video_codec == "libx265" else "fast")
@@ -754,12 +789,16 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_trans.add_argument("--resolution", choices=["original", "1080p", "720p", "480p"], default="720p")
     p_trans.add_argument(
         "--codec",
-        choices=["libx264", "libx265", "h264_nvenc", "hevc_nvenc", "libvpx-vp9"],
+        choices=["libx264", "libx265", "h264_nvenc", "hevc_nvenc", "av1_nvenc", "libsvtav1", "libvpx-vp9"],
         default="libx264",
     )
     p_trans.add_argument("--rate-mode", choices=["crf", "bitrate"], default="crf")
     p_trans.add_argument("--crf", type=int, default=23)
-    p_trans.add_argument("--preset", default="fast", help="編碼速度預設（x264/x265: fast/medium/slow；NVENC: p1~p7；VP9: 0~5）")
+    p_trans.add_argument(
+        "--preset",
+        default="fast",
+        help="編碼速度預設（x264/x265: fast/medium/slow；NVENC: p1~p7；SVT-AV1: 4~10；VP9: 0~5）",
+    )
     p_trans.add_argument("--bitrate", type=float, default=2.0, help="目標碼率 Mbps（rate-mode=bitrate 時使用）")
     p_trans.add_argument("--mono", action="store_true", help="音訊轉單聲道")
     p_trans.add_argument("--audio-bitrate", type=int, default=128, help="音訊碼率 kbps")

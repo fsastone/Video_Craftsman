@@ -14,8 +14,13 @@ env/
 dist/
 build/
 
-# Workspace runtime files (samples, proxies, audio, outputs)
+# Workspace runtime files (samples, proxies, audio, outputs, personal glossaries)
 workspace/
+
+# Local reference docs & personal future specs (keep out of repo)
+Gemini Developer API pricing.md
+SPEC_xmp.md
+SPEC_web.md
 
 # Media & output artifacts anywhere in repo
 *.mp4
