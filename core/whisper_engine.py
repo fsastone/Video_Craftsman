@@ -84,10 +84,20 @@ class TranscriptResult(BaseModel):
     language: str
     language_probability: float = 0.0
     duration_sec: float = 0.0
+    vad_filter: bool = True
     initial_prompt: str = ""
     segments: list[TranscriptSegment] = Field(default_factory=list)
     proofread_model: Optional[str] = None
     proofread_segments: Optional[list[TranscriptSegment]] = None
+    # Stores multiple local-model proofread outputs keyed by model name (e.g. "gemma4:e4b", "qwen3.5:9b")
+    proofread_variants: dict[str, list[TranscriptSegment]] = Field(default_factory=dict)
+
+
+def sanitize_model_tag(model_name: str) -> str:
+    """Convert Ollama model name (e.g. 'gemma4:e4b', 'qwen3.5:9b') into a clean filename suffix."""
+    tag = re.sub(r"[:/\\\s]+", "_", model_name.strip())
+    tag = re.sub(r"[^0-9A-Za-z._-]+", "", tag)
+    return tag or "local"
 
 
 def register_nvidia_dll_dirs() -> list[str]:
@@ -327,6 +337,38 @@ def segments_to_compact_text(segments: list[TranscriptSegment]) -> str:
     return "\n".join(lines) + ("\n" if lines else "")
 
 
+def _parse_srt_timestamp(ts: str) -> float:
+    m = re.match(r"(\d{2}):(\d{2}):(\d{2})[,.](\d{3})", ts.strip())
+    if not m:
+        return 0.0
+    h, mn, s, ms = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+    return h * 3600 + mn * 60 + s + ms / 1000.0
+
+
+def srt_to_compact_text(srt_text: str) -> str:
+    """Convert standard .srt content in-memory into compact `[MM:SS.d - MM:SS.d] 文字` for Gemini."""
+    lines: list[str] = []
+    blocks = re.split(r"\r?\n\s*\r?\n", srt_text.strip())
+    ts_re = re.compile(r"(\d{2}:\d{2}:\d{2}[,.]\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}[,.]\d{3})")
+    for block in blocks:
+        b_lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        if len(b_lines) < 2:
+            continue
+        ts_idx = next((i for i, ln in enumerate(b_lines) if ts_re.search(ln)), -1)
+        if ts_idx < 0 or ts_idx + 1 >= len(b_lines):
+            continue
+        m = ts_re.search(b_lines[ts_idx])
+        assert m is not None
+        start_s = _parse_srt_timestamp(m.group(1))
+        end_s = _parse_srt_timestamp(m.group(2))
+        text = _clean_text(" ".join(b_lines[ts_idx + 1 :]))
+        if text:
+            lines.append(
+                f"[{format_compact_timestamp(start_s)} - {format_compact_timestamp(end_s)}] {text}"
+            )
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
 def build_initial_prompt(
     glossary_terms: Optional[list[str]] = None,
     custom_prompt: str = "",
@@ -547,6 +589,7 @@ def transcribe_media(
         language=detected_lang,
         language_probability=round(lang_prob, 4),
         duration_sec=round(total_duration, 3),
+        vad_filter=vad_filter,
         initial_prompt=initial_prompt.strip(),
         segments=segments,
     )
@@ -585,18 +628,19 @@ def proofread_with_ollama(
     terms_str = "、".join(terms) if terms else "（無特別指定）"
 
     stutter_rule = (
-        "2. 刪除明顯口吃、無意義重複字與贅詞（例如「那個、呃、就是就是」），但不可省略任何教學步驟或改寫成摘要。"
+        "2. 口吃修正（最小幅度）：僅刪除非實質語意的語氣贅詞與卡詞重複（如「那個、呃、就是就是」），**禁止刪減講者完整說出的主詞、受詞、連接詞或口語解釋**。"
         if remove_stutter
-        else "2. 保留講者原口語習慣，僅修正錯別字。"
+        else "2. 保留講者原本的口語習慣與語助詞，僅修正同音錯別字。"
     )
 
     system_prompt = (
-        "你是台灣繁體中文教學影片字幕校對員。\n"
-        "請逐條校對使用者提供的字幕清單，嚴格遵守以下規則：\n"
-        f"1. 全部使用台灣繁體中文，依提供的專有名詞清單修正同音錯別字：{terms_str}\n"
+        "你是台灣繁體中文影片「字幕校對員」（非文章編輯，禁止改寫潤飾）。\n"
+        "字幕必須忠實貼合講者實際說出的字句與語氣，請嚴格遵守以下規則：\n"
+        f"1. 繁體中文與專有名詞修正：僅修正明顯的同音錯別字與專業術語，參考辭庫：{terms_str}\n"
         f"{stutter_rule}\n"
-        "3. 嚴格維持一對一對應：輸入有幾條，輸出 items 就必須有幾條，且 index 編號完全一致（若某條全是無意義語助詞可輸出空字串）。\n"
-        f"4. 保持自然語意斷句，每條精簡流暢（目標每條不超過 {max_chars_per_line} 字，若無法壓縮則以語意完整優先）。"
+        "3. 嚴禁「信雅達」中譯中、嚴禁濃縮成摘要或重組句型（例如「這時候我們會用手扶住它，因為要給它支撐」應保持原口語句型，不可壓縮成「用手扶住給支撐」）。\n"
+        "4. 嚴格維持一對一對應：輸入有幾條，輸出 items 就必須有幾條，且 index 編號完全一致（僅當整條全是無意義停頓贅詞時才可輸出空字串）。\n"
+        f"5. 維持自然口語斷句（單條參考上限約 {max_chars_per_line} 字，以忠實還原原話為最優先）。"
     )
 
     response_schema = {
@@ -692,51 +736,138 @@ def proofread_with_ollama(
     return final_segments
 
 
+def align_subtitle_variants(
+    raw_segments: list[TranscriptSegment],
+    variants: dict[str, list[TranscriptSegment]],
+    max_chars: int = 15,
+) -> list[dict[str, str]]:
+    """Align raw Whisper segments and 1..N proofread variants by timestamp overlap.
+
+    Returns rows anchored to chronological time slots so all columns scroll as one unified table
+    and deleted/split segments in any model never cause downstream row drift.
+    """
+    raw_wrapped = split_segments_by_max_chars(raw_segments, max_chars=max_chars)
+    wrapped_variants: dict[str, list[TranscriptSegment]] = {
+        m_key: split_segments_by_max_chars(segs, max_chars=max_chars)
+        for m_key, segs in variants.items()
+        if segs
+    }
+
+    if not raw_wrapped:
+        return []
+
+    # Assign each variant segment to the single raw segment with highest overlap (or nearest midpoint)
+    assigned: dict[str, dict[int, list[str]]] = {m_key: {} for m_key in wrapped_variants}
+    for m_key, v_segs in wrapped_variants.items():
+        for vs in v_segs:
+            v_mid = (vs.start + vs.end) / 2.0
+            best_idx = -1
+            best_overlap = -1.0
+            for idx, rs in enumerate(raw_wrapped):
+                overlap = min(rs.end, vs.end) - max(rs.start, vs.start)
+                if overlap > best_overlap:
+                    best_overlap = overlap
+                    best_idx = idx
+            if best_overlap <= 0.0:
+                # Fallback to nearest time window within 1.5s
+                best_idx = min(
+                    range(len(raw_wrapped)),
+                    key=lambda i: abs(((raw_wrapped[i].start + raw_wrapped[i].end) / 2.0) - v_mid),
+                )
+            assigned[m_key].setdefault(best_idx, []).append(vs.text)
+
+    rows: list[dict[str, str]] = []
+    for idx, rs in enumerate(raw_wrapped):
+        row: dict[str, str] = {
+            "時間": f"{format_compact_timestamp(rs.start)} - {format_compact_timestamp(rs.end)}",
+            "原始字幕 (Whisper)": rs.text,
+        }
+        for m_key in wrapped_variants:
+            pieces = assigned[m_key].get(idx, [])
+            row[m_key] = " / ".join(pieces) if pieces else "—"
+        rows.append(row)
+    return rows
+
+
 def export_transcript_outputs(
     result: TranscriptResult,
     max_chars_per_line: int = 15,
     output_dir: Optional[Path] = None,
     stem_override: Optional[str] = None,
+    also_save_beside_source: bool = False,
 ) -> dict[str, Path]:
-    """Export intermediate word-level JSON, compact timestamp TXT, and SRT subtitle files."""
+    """Export intermediate word-level JSON, compact timestamp TXT, and SRT subtitle files.
+
+    Proofread files are suffixed directly with the sanitized local model name
+    (e.g. `<stem>_gemma4_e4b.srt`, `<stem>_qwen3.5_9b.srt`) to support multi-model A/B comparison.
+    """
     ensure_workspace_dirs()
     out_dir = (output_dir or OUTPUTS_DIR).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    stem = stem_override or Path(result.source_path).stem
-    # Strip trailing _16k_mono if audio was derived from Module 1
+    src_path = Path(result.source_path)
+    stem = stem_override or src_path.stem
     if stem.endswith("_16k_mono"):
         stem = stem[: -len("_16k_mono")]
+
+    # Keep proofread_variants synchronized with latest proofread_model / proofread_segments
+    if result.proofread_model and result.proofread_segments:
+        result.proofread_variants[result.proofread_model] = result.proofread_segments
 
     json_path = out_dir / f"{stem}_transcript.json"
     json_path.write_text(result.model_dump_json(indent=2), encoding="utf-8")
 
-    # Export raw wrapped SRT + compact transcript
+    # Export raw wrapped SRT (compact format for Gemini is generated in-memory directly from .srt)
     raw_wrapped = split_segments_by_max_chars(result.segments, max_chars=max_chars_per_line)
+    raw_srt_text = segments_to_srt(raw_wrapped)
     srt_path = out_dir / f"{stem}.srt"
-    srt_path.write_text(segments_to_srt(raw_wrapped), encoding="utf-8")
-
-    compact_path = out_dir / f"{stem}_compact.txt"
-    compact_path.write_text(segments_to_compact_text(raw_wrapped), encoding="utf-8")
+    srt_path.write_text(raw_srt_text, encoding="utf-8")
 
     exported: dict[str, Path] = {
         "json": json_path,
         "srt": srt_path,
-        "compact": compact_path,
     }
 
-    if result.proofread_segments:
-        pr_wrapped = split_segments_by_max_chars(
-            result.proofread_segments, max_chars=max_chars_per_line
-        )
-        pr_srt_path = out_dir / f"{stem}_proofread.srt"
-        pr_srt_path.write_text(segments_to_srt(pr_wrapped), encoding="utf-8")
-        pr_compact_path = out_dir / f"{stem}_proofread_compact.txt"
-        pr_compact_path.write_text(segments_to_compact_text(pr_wrapped), encoding="utf-8")
-        exported["proofread_srt"] = pr_srt_path
-        exported["proofread_compact"] = pr_compact_path
+    side_dir = src_path.parent if (also_save_beside_source and src_path.parent.is_dir() and src_path.parent.resolve() != out_dir) else None
+    if side_dir is not None:
+        (side_dir / f"{stem}.srt").write_text(raw_srt_text, encoding="utf-8")
+
+    for model_key, segs in result.proofread_variants.items():
+        if not segs:
+            continue
+        model_tag = sanitize_model_tag(model_key)
+        pr_wrapped = split_segments_by_max_chars(segs, max_chars=max_chars_per_line)
+        pr_srt_text = segments_to_srt(pr_wrapped)
+        pr_srt_path = out_dir / f"{stem}_{model_tag}.srt"
+        pr_srt_path.write_text(pr_srt_text, encoding="utf-8")
+        exported[f"model_srt::{model_key}"] = pr_srt_path
+        if side_dir is not None:
+            (side_dir / f"{stem}_{model_tag}.srt").write_text(pr_srt_text, encoding="utf-8")
 
     return exported
+
+
+def delete_proofread_variant(
+    transcript_json_path: Path,
+    model_key: str,
+) -> None:
+    """Remove a specific local-model proofread variant from JSON and delete its SRT/compact files."""
+    if not transcript_json_path.is_file():
+        return
+    res = TranscriptResult.model_validate_json(transcript_json_path.read_text(encoding="utf-8"))
+    res.proofread_variants.pop(model_key, None)
+    if res.proofread_model == model_key:
+        remaining = list(res.proofread_variants.keys())
+        res.proofread_model = remaining[-1] if remaining else None
+        res.proofread_segments = res.proofread_variants[res.proofread_model] if res.proofread_model else None
+    transcript_json_path.write_text(res.model_dump_json(indent=2), encoding="utf-8")
+
+    stem = transcript_json_path.stem[: -len("_transcript")]
+    tag = sanitize_model_tag(model_key)
+    for fname in (f"{stem}_{tag}.srt", f"{stem}_{tag}_compact.txt"):
+        target = transcript_json_path.parent / fname
+        if target.is_file():
+            target.unlink(missing_ok=True)
 
 
 def _cli_progress(ratio: float, message: str) -> None:

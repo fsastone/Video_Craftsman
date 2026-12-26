@@ -29,6 +29,7 @@ from core.config import (
     load_env,
 )
 from core.ffmpeg_tools import probe_media
+from core.whisper_engine import srt_to_compact_text
 from core.xml_exporter import EditSegment, export_premiere_xml
 
 AnalysisMode = Literal["agentic", "static_1fps", "static_2fps_reasoning"]
@@ -605,7 +606,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_an = sub.add_parser("analyze", help="上傳代理影片至 Gemini 並輸出結構化剪輯分析 JSON")
     p_an.add_argument("proxy_video", help="代理影片路徑（480p/720p MP4）")
     p_an.add_argument("--original", required=True, help="本機原始高畫質影片絕對路徑（寫入 XML 用）")
-    p_an.add_argument("--transcript", default="", help="選填：模組 2 精簡時間戳逐字稿 .txt 路徑")
+    p_an.add_argument("--transcript", default="", help="選填：模組 2 字幕檔（.srt 或精簡時間戳 .txt）路徑")
     p_an.add_argument("--model", default=GEMINI_MODEL_OPTIONS[0], help="Gemini 模型名稱")
     p_an.add_argument(
         "--mode",
@@ -629,7 +630,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             transcript_text = ""
             if args.transcript:
                 tpath = clean_user_path(args.transcript).resolve()
-                transcript_text = tpath.read_text(encoding="utf-8")
+                raw_tr = tpath.read_text(encoding="utf-8")
+                transcript_text = (
+                    srt_to_compact_text(raw_tr)
+                    if (tpath.suffix.lower() == ".srt" or "-->" in raw_tr)
+                    else raw_tr
+                )
 
             run = analyze_video(
                 proxy_video_path=args.proxy_video,

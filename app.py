@@ -6,10 +6,12 @@ from datetime import datetime
 import html
 import os
 from pathlib import Path
+import re
 import subprocess
+import sys
 import threading
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 import pandas as pd
 import streamlit as st
@@ -61,13 +63,16 @@ from core.whisper_engine import (
     WHISPER_MODEL_OPTIONS,
     TranscriptResult,
     WhisperEngineError,
+    align_subtitle_variants,
     build_initial_prompt,
+    delete_proofread_variant,
     export_transcript_outputs,
     get_cuda_info,
     proofread_with_ollama,
-    segments_to_compact_text,
+    sanitize_model_tag,
     segments_to_srt,
     split_segments_by_max_chars,
+    srt_to_compact_text,
     transcribe_media,
 )
 from core.xml_exporter import EditSegment, export_premiere_xml
@@ -122,6 +127,147 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
+
+def _inject_ui_css() -> None:
+    """Apply subtle global CSS for crisp vertical alignment and compact checkbox stacking."""
+    st.markdown(
+        """
+        <style>
+        /* Keep stacked checkboxes tight so 2 checkboxes match a 40px selectbox/button height */
+        div[data-testid="stCheckbox"] {
+            margin-top: 0px !important;
+            margin-bottom: 2px !important;
+            min-height: 20px !important;
+        }
+        div[data-testid="stCheckbox"] label {
+            min-height: 20px !important;
+            padding-top: 0px !important;
+            padding-bottom: 0px !important;
+        }
+        /* Sidebar section header alignment with icon buttons */
+        .vc-side-hdr {
+            margin: 0;
+            padding: 0;
+            font-size: 1.15rem;
+            font-weight: 600;
+            line-height: 38px;
+        }
+        .vc-info-hdr {
+            margin: 0 0 0.5rem 0;
+            padding: 0;
+            font-size: 1.35rem;
+            font-weight: 600;
+            line-height: 1.3;
+        }
+        .vc-help-dot {
+            cursor: help;
+            opacity: 0.72;
+            font-size: 0.95rem;
+            margin-left: 4px;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def _save_uploaded_file(uploaded_file: object, target_dir: Path) -> Path:
+    """Persist a drag-and-drop uploaded file locally without re-writing identical files on rerun."""
+    ensure_workspace_dirs()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    name = Path(str(getattr(uploaded_file, "name", "uploaded.bin"))).name
+    size = int(getattr(uploaded_file, "size", 0) or 0)
+    dst = (target_dir / name).resolve()
+    if not (dst.is_file() and size > 0 and dst.stat().st_size == size):
+        dst.write_bytes(uploaded_file.getbuffer())  # type: ignore[attr-defined]
+    return dst
+
+
+def _is_valid_subtitle_file(text: str) -> bool:
+    """Validate that a subtitle/transcript file contains valid SRT cues or compact timestamps."""
+    if not text.strip():
+        return False
+    if "-->" in text and bool(srt_to_compact_text(text).strip()):
+        return True
+    pattern = re.compile(r"^\[\d{2}:\d{2}(?::\d{2})?\.\d\s*-\s*\d{2}:\d{2}(?::\d{2})?\.\d\]\s*.+")
+    return any(pattern.match(line.strip()) for line in text.splitlines() if line.strip())
+
+
+def _load_transcript_for_gemini(path: Path) -> str:
+    """Read an .srt (or legacy compact .txt) file and convert in-memory to compact timestamp lines."""
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    if path.suffix.lower() == ".srt" or "-->" in raw:
+        return srt_to_compact_text(raw)
+    return raw
+
+
+def _browse_folder_dialog(initial_dir: str = "") -> Optional[str]:
+    """Open a native OS folder picker dialog in an isolated subprocess so it stays topmost."""
+    init_path = clean_user_path(initial_dir) if initial_dir.strip() else WORKSPACE_DIR
+    if not init_path.is_dir():
+        init_path = WORKSPACE_DIR
+
+    script = (
+        "import sys, tkinter as tk; from tkinter import filedialog as fd; "
+        "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); "
+        "d = fd.askdirectory(initialdir=sys.argv[1], title='選擇資料夾'); "
+        "r.destroy(); print(d or '', end='')"
+    )
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", script, str(init_path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env={**os.environ, "PYTHONUTF8": "1"},
+            creationflags=creationflags,
+            timeout=180,
+            check=False,
+        )
+        chosen = (proc.stdout or "").strip()
+        return chosen if chosen else None
+    except Exception:
+        return None
+
+
+def _render_folder_picker_row(
+    label: str,
+    input_key: str,
+    default_value: str = "",
+    placeholder: str = "",
+    show_rescan: bool = True,
+) -> str:
+    """Render a folder path input paired with a native OS '📂 瀏覽' button (+ optional Rescan)."""
+    pending_key = f"_pending_dir_{input_key}"
+    if pending_key in st.session_state:
+        st.session_state[input_key] = st.session_state.pop(pending_key)
+    elif input_key not in st.session_state:
+        st.session_state[input_key] = default_value
+
+    if show_rescan:
+        c_in, c_br, c_rs = st.columns([4.2, 1.0, 0.9], vertical_alignment="bottom")
+    else:
+        c_in, c_br = st.columns([4.8, 1.0], vertical_alignment="bottom")
+        c_rs = None
+
+    with c_in:
+        folder_val = st.text_input(
+            label,
+            placeholder=placeholder,
+            key=input_key,
+        )
+    with c_br:
+        if st.button("📂 瀏覽", key=f"{input_key}_browse_btn", use_container_width=True):
+            picked = _browse_folder_dialog(folder_val or default_value)
+            if picked:
+                st.session_state[pending_key] = picked
+                st.rerun()
+    if c_rs is not None:
+        with c_rs:
+            st.button("🔄 掃描", key=f"{input_key}_rescan_btn", use_container_width=True)
+    return folder_val
 
 
 def _format_size(num_bytes: int) -> str:
@@ -212,17 +358,25 @@ def _load_persisted_transcript(
     except Exception:
         return None, {}, None
 
+    # Migrate legacy single proofread_model into proofread_variants cleanly
+    if res.proofread_model and res.proofread_segments and res.proofread_model not in res.proofread_variants:
+        res.proofread_variants[res.proofread_model] = res.proofread_segments
+
     stem = target_json.stem[: -len("_transcript")]
     files: dict[str, Path] = {"json": target_json}
-    for key, fname in (
-        ("srt", f"{stem}.srt"),
-        ("compact", f"{stem}_compact.txt"),
-        ("proofread_srt", f"{stem}_proofread.srt"),
-        ("proofread_compact", f"{stem}_proofread_compact.txt"),
-    ):
-        p = OUTPUTS_DIR / fname
-        if p.is_file():
-            files[key] = p
+    raw_srt = OUTPUTS_DIR / f"{stem}.srt"
+    if raw_srt.is_file():
+        files["srt"] = raw_srt
+
+    # Map each saved local-model proofread SRT (<stem>_<model_tag>.srt) + legacy fallback
+    for model_key in res.proofread_variants:
+        tag = sanitize_model_tag(model_key)
+        p_new = OUTPUTS_DIR / f"{stem}_{tag}.srt"
+        p_legacy = OUTPUTS_DIR / f"{stem}_proofread.srt"
+        if p_new.is_file():
+            files[f"model_srt::{model_key}"] = p_new
+        elif p_legacy.is_file():
+            files[f"model_srt::{model_key}"] = p_legacy
     return res, files, target_json
 
 
@@ -248,14 +402,39 @@ def _load_persisted_analysis(
         return [], 0, None
 
 
-def _render_file_action_row(label: str, path: Path, meta: str, key: str) -> None:
-    """Render a compact single-line result row with inline Open File & Open Folder buttons."""
-    c_info, c_open, c_dir = st.columns([4.4, 0.9, 0.9], vertical_alignment="center")
+def _render_file_action_row(
+    label: str,
+    path: Path,
+    meta: str,
+    key: str,
+    allow_delete: bool = False,
+    on_delete: Optional[Callable[[], None]] = None,
+) -> None:
+    """Render a compact single-line result row with inline Open, Folder, and optional Delete popover."""
+    if allow_delete:
+        c_info, c_open, c_dir, c_del = st.columns([4.1, 0.85, 0.85, 0.55], vertical_alignment="center")
+    else:
+        c_info, c_open, c_dir = st.columns([4.4, 0.9, 0.9], vertical_alignment="center")
+        c_del = None
+
     c_info.markdown(f"**{label}**：`{path.name}`　{meta}")
     if c_open.button("📂 開啟", key=f"{key}_open", use_container_width=True):
         _open_local_file(path)
     if c_dir.button("📁 位置", key=f"{key}_dir", use_container_width=True):
         _reveal_in_explorer(path)
+    if c_del is not None:
+        with c_del.popover("🗑️", use_container_width=True):
+            st.caption(f"確定永久刪除 `{path.name}`？")
+            if st.button("確認刪除", type="primary", key=f"{key}_del_confirm", use_container_width=True):
+                try:
+                    if on_delete is not None:
+                        on_delete()
+                    elif path.is_file():
+                        path.unlink(missing_ok=True)
+                    st.toast(f"已刪除 {path.name}", icon="🗑️")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"刪除失敗：{exc}")
 
 
 def _get_env_status(force_refresh: bool = False) -> dict[str, dict[str, object]]:
@@ -283,8 +462,8 @@ def _render_sidebar() -> dict[str, dict[str, object]]:
         st.title("🎬 Video_Craftsman")
         st.caption("本機影音前製與 AI 剪輯輔助")
 
-        h_col, r_col = st.columns([3.6, 1.0], vertical_alignment="center")
-        h_col.subheader("服務狀態")
+        h_col, r_col = st.columns([3.8, 1.0], vertical_alignment="center")
+        h_col.markdown('<div class="vc-side-hdr">服務狀態</div>', unsafe_allow_html=True)
         refresh = r_col.button("🔄", help="重新檢測環境狀態", key="sidebar_refresh", use_container_width=True)
         status = _get_env_status(force_refresh=refresh)
 
@@ -319,9 +498,9 @@ def _render_sidebar() -> dict[str, dict[str, object]]:
 
         st.divider()
         ws_escaped = html.escape(str(WORKSPACE_DIR), quote=True)
-        w_col, o_col = st.columns([3.6, 1.0], vertical_alignment="center")
+        w_col, o_col = st.columns([3.8, 1.0], vertical_alignment="center")
         w_col.markdown(
-            f'<h3 style="margin:0;padding:0;cursor:help;" title="{ws_escaped}">工作資料夾 ⓘ</h3>',
+            f'<div class="vc-side-hdr" style="cursor:help;" title="{ws_escaped}">工作資料夾 <span class="vc-help-dot">ⓘ</span></div>',
             unsafe_allow_html=True,
         )
         if o_col.button("📂", help=f"開啟工作資料夾：{WORKSPACE_DIR}", key="sidebar_open_ws", use_container_width=True):
@@ -364,50 +543,95 @@ def _render_media_info(info: MediaInfo) -> None:
     )
 
 
+def _list_audio_and_video_files(directory: Path) -> list[Path]:
+    """List supported WAV and video files inside any local directory, newest first."""
+    if not directory.exists() or not directory.is_dir():
+        return []
+    allowed = {".wav", *VIDEO_EXTENSIONS}
+    items = [p for p in directory.iterdir() if p.is_file() and p.suffix.lower() in allowed]
+    return sorted(items, key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+def _is_outside_workspace(path: Optional[Path]) -> bool:
+    if path is None:
+        return False
+    try:
+        path.resolve().relative_to(WORKSPACE_DIR.resolve())
+        return False
+    except ValueError:
+        return True
+
+
+def _detect_whisper_config_diffs(
+    existing: TranscriptResult,
+    model_name: str,
+    device: str,
+    compute_type: str,
+    language: str,
+    vad_filter: bool,
+    initial_prompt: str,
+) -> list[str]:
+    """Compare current UI Whisper parameters against metadata saved in *_transcript.json."""
+    diffs: list[str] = []
+    if existing.model_name != model_name:
+        diffs.append(f"模型 ({existing.model_name} → {model_name})")
+    if existing.device != device:
+        diffs.append(f"裝置 ({existing.device} → {device})")
+    effective_compute = "int8" if (device == "cpu" and compute_type == "float16") else compute_type
+    if existing.compute_type != effective_compute:
+        diffs.append(f"精度 ({existing.compute_type} → {effective_compute})")
+    if language != "auto" and existing.language != language:
+        diffs.append(f"語言 ({existing.language} → {language})")
+    if existing.vad_filter != vad_filter:
+        diffs.append(f"VAD ({'開' if existing.vad_filter else '關'} → {'開' if vad_filter else '關'})")
+    if existing.initial_prompt.strip() != initial_prompt.strip():
+        diffs.append("專有名詞辭庫")
+    return diffs
+
+
 def _select_video_source() -> Optional[Path]:
-    st.subheader("1. 選取來源影片（保留本機真實絕對路徑）")
+    st.subheader("1. 選取來源影片")
     pick_mode = st.radio(
         "選取方式",
-        options=["從資料夾選取", "直接貼上檔案絕對路徑"],
+        options=["從資料夾選取", "拖曳上傳／貼上路徑"],
         horizontal=True,
         label_visibility="collapsed",
+        key="tab1_pick_mode",
     )
 
     selected_path: Optional[Path] = None
 
     if pick_mode == "從資料夾選取":
-        col_dir, col_refresh = st.columns([5, 1])
-        with col_dir:
-            folder_input = st.text_input(
-                "掃描資料夾路徑（預設為 workspace/samples）",
-                value=str(SAMPLES_DIR),
-                key="tab1_scan_folder",
-            )
-        with col_refresh:
-            st.write("")
-            st.write("")
-            st.button("重新掃描", key="tab1_rescan_btn", use_container_width=True)
+        folder_input = _render_folder_picker_row(
+            label="掃描資料夾路徑（可點右側瀏覽任意本機資料夾）",
+            input_key="tab1_scan_folder",
+            default_value=str(SAMPLES_DIR),
+            show_rescan=True,
+        )
 
         scan_dir = clean_user_path(folder_input)
         videos = list_video_files(scan_dir)
         if not scan_dir.exists():
             st.warning(f"資料夾不存在：`{scan_dir}`")
         elif not videos:
-            st.info(
-                f"目前資料夾內尚無影片檔案。請將測試影片放入 `{scan_dir}` 後點擊「重新掃描」，"
-                "或切換為「直接貼上檔案絕對路徑」。"
-            )
+            st.info("目前資料夾內尚無影片檔案，可放入檔案後重新掃描，或切換「拖曳上傳／貼上路徑」。")
         else:
             selected_path = st.selectbox(
-                f"找到 {len(videos)} 支影片，請選擇：",
+                f"找到 {len(videos)} 支影片：",
                 options=videos,
                 format_func=lambda p: f"{p.name}  ({_format_size(p.stat().st_size)})",
                 key="tab1_selected_video",
             )
     else:
+        uploaded = st.file_uploader(
+            "拖曳或點選影片檔（將存入 samples/）",
+            type=[ext.lstrip(".") for ext in VIDEO_EXTENSIONS],
+            key="tab1_file_uploader",
+        )
         raw_input = st.text_input(
-            "本機影片絕對路徑（支援 Windows「複製路徑」直接貼上）",
-            placeholder=r'例如：D:\Videos\lesson_01.mp4',
+            "或直接貼上本機影片絕對路徑",
+            placeholder=r'或直接貼上本機影片絕對路徑（保留原檔位置，如 D:\Videos\lesson_01.mp4）',
+            label_visibility="collapsed",
             key="tab1_manual_video_path",
         )
         if raw_input.strip():
@@ -416,6 +640,9 @@ def _select_video_source() -> Optional[Path]:
                 selected_path = candidate.resolve()
             else:
                 st.error(f"找不到檔案：`{candidate}`")
+        elif uploaded is not None:
+            selected_path = _save_uploaded_file(uploaded, SAMPLES_DIR)
+            st.caption(f"已存入工作資料夾：`samples/{selected_path.name}`")
 
     return selected_path
 
@@ -486,17 +713,12 @@ def _render_tab1_ffmpeg(env_status: dict[str, dict[str, object]]) -> None:
 
     if tab1_workflow == "多檔批次（一鍵壓 Proxy + WAV）":
         st.subheader("1. 批次選取影片")
-        col_dir, col_ref = st.columns([5, 1])
-        with col_dir:
-            batch_folder = st.text_input(
-                "掃描資料夾路徑",
-                value=str(SAMPLES_DIR),
-                key="tab1_batch_folder",
-            )
-        with col_ref:
-            st.write("")
-            st.write("")
-            st.button("重新掃描", key="tab1_batch_rescan", use_container_width=True)
+        batch_folder = _render_folder_picker_row(
+            label="掃描資料夾路徑",
+            input_key="tab1_batch_folder",
+            default_value=str(SAMPLES_DIR),
+            show_rescan=True,
+        )
 
         videos = list_video_files(clean_user_path(batch_folder))
         if not videos:
@@ -960,19 +1182,29 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
     selected_batch_inputs: list[Path] = []
 
     if tab2_workflow == "多檔批次轉錄":
-        batch_src_type = st.radio(
-            "批次來源",
-            options=["workspace/audio 內的 WAV", "workspace/samples 內的影片（自動抽 WAV）"],
+        b_preset = st.radio(
+            "批次資料夾來源",
+            options=["工作區 audio/（WAV）", "工作區 samples/（原片）", "自訂資料夾（剪輯成片）"],
             horizontal=True,
             key="tab2_batch_src_type",
         )
-        candidates = (
-            sorted(AUDIO_DIR.glob("*.wav"), key=lambda p: p.stat().st_mtime, reverse=True)
-            if batch_src_type.startswith("workspace/audio")
-            else list_video_files(SAMPLES_DIR)
-        )
+        if b_preset.startswith("工作區 audio"):
+            batch_dir = AUDIO_DIR
+        elif b_preset.startswith("工作區 samples"):
+            batch_dir = SAMPLES_DIR
+        else:
+            custom_b_dir = _render_folder_picker_row(
+                label="成片資料夾路徑",
+                input_key="tab2_batch_ext_dir",
+                default_value="",
+                placeholder=r"點右側「📂 瀏覽」選擇資料夾，或貼上路徑",
+                show_rescan=False,
+            )
+            batch_dir = clean_user_path(custom_b_dir) if custom_b_dir.strip() else SAMPLES_DIR
+
+        candidates = _list_audio_and_video_files(batch_dir)
         if not candidates:
-            st.info("目前來源資料夾尚無檔案。")
+            st.info(f"`{batch_dir}` 內尚無支援的音訊或影片檔。")
         else:
             sel_all = st.checkbox(f"全選全部檔案（共 {len(candidates)} 檔）", value=True, key="tab2_batch_all")
             selected_batch_inputs = st.multiselect(
@@ -985,39 +1217,58 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
     else:
         source_mode = st.radio(
             "輸入類型",
-            options=["從 workspace/audio 選取 WAV", "從 workspace/samples 選取影片（自動抽音訊）", "直接貼上音訊／影片絕對路徑"],
+            options=["從資料夾選取", "拖曳上傳／貼上路徑"],
             horizontal=True,
+            label_visibility="collapsed",
             key="tab2_source_mode",
         )
 
-        if source_mode == "從 workspace/audio 選取 WAV":
-            wavs = sorted(AUDIO_DIR.glob("*.wav"), key=lambda p: p.stat().st_mtime, reverse=True)
-            if not wavs:
-                st.info(
-                    f"`{AUDIO_DIR}` 內尚無 `.wav` 檔案。請先在「FFmpeg 轉檔器」抽取音訊，或切換為直接選取影片。"
-                )
+        if source_mode == "從資料夾選取":
+            dir_preset = st.radio(
+                "資料夾快速切換",
+                options=["audio/（WAV）", "samples/（原片）", "自訂資料夾（成片用）"],
+                horizontal=True,
+                label_visibility="collapsed",
+                key="tab2_dir_preset",
+            )
+            if dir_preset.startswith("audio"):
+                scan_dir = AUDIO_DIR
+            elif dir_preset.startswith("samples"):
+                scan_dir = SAMPLES_DIR
             else:
-                selected_input = st.selectbox(
-                    f"選擇 16kHz WAV 音訊檔（共 {len(wavs)} 檔）：",
-                    options=wavs,
-                    format_func=lambda p: f"{p.name}  ({_format_size(p.stat().st_size)})",
-                    key="tab2_wav_select",
+                ext_dir_str = _render_folder_picker_row(
+                    label="外部成片資料夾路徑（支援任意本機資料夾）",
+                    input_key="tab2_ext_folder",
+                    default_value="",
+                    placeholder=r"點右側「📂 瀏覽」選擇成片資料夾，或貼上路徑",
+                    show_rescan=True,
                 )
-        elif source_mode == "從 workspace/samples 選取影片（自動抽音訊）":
-            videos = list_video_files(SAMPLES_DIR)
-            if not videos:
-                st.info(f"`{SAMPLES_DIR}` 內尚無影片檔案。")
-            else:
-                selected_input = st.selectbox(
-                    f"選擇影片檔（將自動呼叫模組 1 抽取 WAV，共 {len(videos)} 檔）：",
-                    options=videos,
-                    format_func=lambda p: f"{p.name}  ({_format_size(p.stat().st_size)})",
-                    key="tab2_video_select",
-                )
+                scan_dir = clean_user_path(ext_dir_str) if ext_dir_str.strip() else Path("")
+
+            if str(scan_dir) and scan_dir.is_dir():
+                media_files = _list_audio_and_video_files(scan_dir)
+                if not media_files:
+                    st.info("此資料夾內尚無 `.wav` 或影片檔案。")
+                else:
+                    selected_input = st.selectbox(
+                        f"選取音訊／影片檔（共 {len(media_files)} 檔）：",
+                        options=media_files,
+                        format_func=lambda p: f"{p.name}  ({_format_size(p.stat().st_size)})",
+                        key="tab2_dir_file_select",
+                    )
+            elif dir_preset.startswith("自訂") and str(scan_dir):
+                st.warning(f"資料夾不存在：`{scan_dir}`")
         else:
+            allowed_exts = ["wav"] + [ext.lstrip(".") for ext in VIDEO_EXTENSIONS]
+            up_media = st.file_uploader(
+                "拖曳或點選 WAV 音訊檔／影片檔",
+                type=allowed_exts,
+                key="tab2_file_uploader",
+            )
             raw_in = st.text_input(
-                "本機 `.wav` 或影片絕對路徑",
-                placeholder=r"例如：D:\Video_Craftsman\workspace\audio\lesson_16k_mono.wav",
+                "或直接貼上檔案絕對路徑",
+                placeholder=r"或直接貼上本機成片／WAV 絕對路徑（如 D:\Exports\final_01.mp4）",
+                label_visibility="collapsed",
                 key="tab2_manual_path",
             )
             if raw_in.strip():
@@ -1026,9 +1277,37 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
                     selected_input = cand.resolve()
                 else:
                     st.error(f"找不到檔案：`{cand}`")
+            elif up_media is not None:
+                dest_dir = AUDIO_DIR if str(up_media.name).lower().endswith(".wav") else SAMPLES_DIR
+                selected_input = _save_uploaded_file(up_media, dest_dir)
+                st.caption(f"已存入工作資料夾：`{dest_dir.name}/{selected_input.name}`")
+
+    # For finished videos stored outside workspace/, allow saving .srt right beside the source video
+    is_external_source = (
+        _is_outside_workspace(selected_input)
+        if tab2_workflow != "多檔批次轉錄"
+        else any(_is_outside_workspace(p) for p in selected_batch_inputs)
+    )
+    save_beside_source = False
+    if is_external_source:
+        save_beside_source = st.checkbox(
+            "同步將 .srt 字幕輸出至來源成片同資料夾（方便剪輯軟體／播放器自動載入）",
+            value=True,
+            key="tab2_save_beside_src",
+        )
 
     st.divider()
-    st.subheader("2. Whisper 轉錄參數與專有名詞提示")
+    whisper_guide_tip = html.escape(
+        "• 模型：繁中教學首選 large-v3-turbo（準度近 large-v3、快 4 倍）；small/base/tiny 僅適英文或粗測\n"
+        "• 裝置：cuda（NVIDIA GPU 加速，2 分鐘音訊約 9 秒）；cpu（免顯存，約 40～90 秒）\n"
+        "• 精度：float16 為 GPU 最佳預設；int8 省顯存（CPU 必選）；float32 僅除錯用",
+        quote=True,
+    )
+    st.markdown(
+        f'<div class="vc-info-hdr">2. Whisper 轉錄參數與專有名詞提示'
+        f'<span class="vc-help-dot" title="{whisper_guide_tip}">ⓘ</span></div>',
+        unsafe_allow_html=True,
+    )
 
     col1, col2, col3, col4 = st.columns(4)
     whisper_model_hints = {
@@ -1081,18 +1360,11 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
         )
         st.caption("指定 zh 避免誤判日／粵語")
 
-    with st.expander("📖 Whisper 模型、裝置與精度速查指南", expanded=False):
-        st.markdown(
-            "- **模型選擇**：繁中專業教學首選 **`large-v3-turbo`**（準度近 `large-v3` 但快 4 倍）；`small`/`base`/`tiny` 雖快但對解剖詞彙容錯低。\n"
-            "- **運算裝置**：`cuda` 透過 NVIDIA GPU 數千核心平行運算，2 分鐘音訊僅約 9 秒；`cpu` 則需約 40～90 秒。\n"
-            "- **計算精度**：`float16` 為 RTX GPU 最佳預設；`int8` 透過量化把權重壓小省顯存（CPU 模式建議用 `int8`）；`float32` 僅在舊硬體不支援半精度時使用。"
-        )
-
     opt_col1, opt_col2 = st.columns([2.2, 1.0])
     local_glossary = load_local_glossary()
     with opt_col1:
         g_hdr, g_save_col = st.columns([3.5, 1.0], vertical_alignment="center")
-        g_hdr.caption("專有名詞辭庫（僅存於本機 `workspace/glossary.json`，不上傳 Git）")
+        g_hdr.caption("專有名詞辭庫（本地儲存）")
         save_glossary_btn = g_save_col.button("💾 儲存辭庫", key="tab2_save_glossary", use_container_width=True)
         glossary_text = st.text_area(
             "專有名詞提示清單",
@@ -1130,6 +1402,22 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
     has_local_models = len(detected_models) > 0
 
     persisted_tr, persisted_files, persisted_json = _load_persisted_transcript(selected_input)
+    current_prompt_preview = build_initial_prompt(_parse_glossary_input(glossary_text))
+    config_diffs: list[str] = []
+    if persisted_tr is not None and selected_input is not None and _canonical_stem(Path(persisted_tr.source_path)) == _canonical_stem(selected_input):
+        config_diffs = _detect_whisper_config_diffs(
+            existing=persisted_tr,
+            model_name=model_name,
+            device=device,
+            compute_type=compute_type,
+            language=language,
+            vad_filter=vad_filter,
+            initial_prompt=current_prompt_preview,
+        )
+        if config_diffs:
+            st.caption("⚡ 偵測到 Whisper 設定變更：" + "、".join(config_diffs) + "（可直接重跑更新原始字幕）")
+        else:
+            st.caption("✅ 目前 Whisper 設定與既有原始字幕相同（仍可隨時重跑）")
 
     oll_col1, oll_col2, oll_col3 = st.columns([1.2, 1.25, 1.55], vertical_alignment="bottom")
     with oll_col1:
@@ -1244,7 +1532,11 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
                             remove_stutter=remove_stutter,
                             progress_callback=_b_oll_cb,
                         )
-                    exported = export_transcript_outputs(result, max_chars_per_line=max_chars)
+                    exported = export_transcript_outputs(
+                result,
+                max_chars_per_line=max_chars,
+                also_save_beside_source=save_beside_source,
+            )
                     rows.append({
                         "檔案": item_path.name,
                         "時長": f"{result.duration_sec:.1f}s",
@@ -1289,7 +1581,11 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
             )
             progress_bar.progress(0.98)
             status_box.info("匯出校對版字幕檔（98%）...")
-            exported = export_transcript_outputs(persisted_tr, max_chars_per_line=max_chars)
+            exported = export_transcript_outputs(
+                persisted_tr,
+                max_chars_per_line=max_chars,
+                also_save_beside_source=save_beside_source,
+            )
             elapsed = time.perf_counter() - t0
             st.session_state["last_transcript"] = persisted_tr
             st.session_state["last_transcript_files"] = exported
@@ -1358,7 +1654,11 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
 
             progress_bar.progress(0.98)
             status_box.info("匯出字幕檔（98%）...")
-            exported = export_transcript_outputs(result, max_chars_per_line=max_chars)
+            exported = export_transcript_outputs(
+                result,
+                max_chars_per_line=max_chars,
+                also_save_beside_source=save_beside_source,
+            )
             elapsed = time.perf_counter() - t0
             st.session_state["last_transcript"] = result
             st.session_state["last_transcript_files"] = exported
@@ -1398,33 +1698,117 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
             f"時長：**{last_result.duration_sec:.1f}s** ｜ 字幕：**{len(raw_wrapped)} 條**{elapsed_part}"
         )
 
-        # Workflow order: Original SRT first, then Proofread SRT (hide internal JSON & compact intermediates)
-        for fkey, flbl in (("srt", "原始版字幕"), ("proofread_srt", "校對版字幕")):
-            fpath = last_files.get(fkey)
-            if fpath and fpath.exists():
+        # Workflow order: Original SRT first, then each local-model proofread SRT (<stem>_<model>.srt)
+        raw_srt_path = last_files.get("srt")
+        if raw_srt_path and raw_srt_path.exists():
+            def _del_raw(_p: Path = raw_srt_path, _j: Optional[Path] = last_files.get("json")) -> None:
+                _p.unlink(missing_ok=True)
+                if _j and _j.is_file():
+                    _j.unlink(missing_ok=True)
+                st.session_state.pop("last_transcript", None)
+                st.session_state.pop("last_transcript_files", None)
+
+            _render_file_action_row(
+                "原始版字幕",
+                raw_srt_path,
+                _format_size(raw_srt_path.stat().st_size),
+                key="tab2_out_srt",
+                allow_delete=True,
+                on_delete=_del_raw,
+            )
+
+        # Gather all proofread variants keyed by model name
+        variants: dict[str, list] = dict(last_result.proofread_variants)
+        if last_result.proofread_model and last_result.proofread_segments and last_result.proofread_model not in variants:
+            variants[last_result.proofread_model] = last_result.proofread_segments
+
+        tr_json_path = last_files.get("json")
+        for m_key in variants:
+            m_path = last_files.get(f"model_srt::{m_key}")
+            if m_path and m_path.exists():
+                def _del_variant(_mk: str = m_key, _jp: Optional[Path] = tr_json_path) -> None:
+                    if _jp and _jp.is_file():
+                        delete_proofread_variant(_jp, _mk)
+                    st.session_state.pop("last_transcript", None)
+                    st.session_state.pop("last_transcript_files", None)
+
                 _render_file_action_row(
-                    flbl,
-                    fpath,
-                    _format_size(fpath.stat().st_size),
-                    key=f"tab2_out_{fkey}",
+                    f"校對版字幕（{m_key}）",
+                    m_path,
+                    _format_size(m_path.stat().st_size),
+                    key=f"tab2_out_pr_{sanitize_model_tag(m_key)}",
+                    allow_delete=True,
+                    on_delete=_del_variant,
                 )
 
-        if last_result.proofread_segments:
-            pr_wrapped = split_segments_by_max_chars(
-                last_result.proofread_segments, max_chars=last_max_chars
+        # Auto 1 / 2 / 3-column comparison with unified time-aligned scrolling (handles split/deleted lines cleanly)
+        variant_keys = list(variants.keys())
+        if len(variant_keys) >= 1:
+            view_mode = st.radio(
+                "檢視模式",
+                options=["📊 時間軸同步對照（統一滾動）", "📄 純文字 SRT"],
+                horizontal=True,
+                label_visibility="collapsed",
+                key="tab2_preview_view_mode",
             )
-            c_raw, c_pr = st.columns(2)
-            with c_raw:
-                st.caption("原始版字幕 (Whisper)")
-                st.text_area("raw_srt", value=srt_text, height=300, label_visibility="collapsed")
-            with c_pr:
-                st.caption(f"校對版字幕 ({last_result.proofread_model})")
-                st.text_area(
-                    "pr_srt",
-                    value=segments_to_srt(pr_wrapped),
-                    height=300,
-                    label_visibility="collapsed",
+
+            compare_models = variant_keys
+            if len(variant_keys) > 2:
+                pick_a, pick_b = st.columns(2)
+                m_a = pick_a.selectbox("對照模型 A", variant_keys, index=0, key="tab2_ab_m_a")
+                m_b = pick_b.selectbox("對照模型 B", variant_keys, index=1, key="tab2_ab_m_b")
+                compare_models = [m_a, m_b] if m_a != m_b else [m_a]
+
+            if view_mode.startswith("📊"):
+                aligned_rows = align_subtitle_variants(
+                    last_result.segments,
+                    {m: variants[m] for m in compare_models},
+                    max_chars=last_max_chars,
                 )
+                if aligned_rows:
+                    col_cfg: dict[str, object] = {
+                        "時間": st.column_config.TextColumn("時間軸", width=118),
+                        "原始字幕 (Whisper)": st.column_config.TextColumn("原始字幕 (Whisper)", width="medium"),
+                    }
+                    for m in compare_models:
+                        col_cfg[m] = st.column_config.TextColumn(f"校對版 ({m})", width="medium")
+                    st.dataframe(
+                        pd.DataFrame(aligned_rows),
+                        use_container_width=True,
+                        hide_index=True,
+                        height=360,
+                        column_config=col_cfg,
+                    )
+            else:
+                if len(compare_models) >= 2:
+                    m_a, m_b = compare_models[0], compare_models[1]
+                    c_raw, c_ma, c_mb = st.columns(3)
+                    with c_raw:
+                        st.caption("原始版字幕 (Whisper)")
+                        st.text_area("raw_srt_3", value=srt_text, height=320, label_visibility="collapsed")
+                    with c_ma:
+                        st.caption(f"校對版 A ({m_a})")
+                        wr_a = split_segments_by_max_chars(variants[m_a], max_chars=last_max_chars)
+                        st.text_area("pr_srt_a", value=segments_to_srt(wr_a), height=320, label_visibility="collapsed")
+                    with c_mb:
+                        st.caption(f"校對版 B ({m_b})")
+                        wr_b = split_segments_by_max_chars(variants[m_b], max_chars=last_max_chars)
+                        st.text_area("pr_srt_b", value=segments_to_srt(wr_b), height=320, label_visibility="collapsed")
+                else:
+                    m_only = compare_models[0]
+                    pr_wrapped = split_segments_by_max_chars(variants[m_only], max_chars=last_max_chars)
+                    c_raw, c_pr = st.columns(2)
+                    with c_raw:
+                        st.caption("原始版字幕 (Whisper)")
+                        st.text_area("raw_srt", value=srt_text, height=300, label_visibility="collapsed")
+                    with c_pr:
+                        st.caption(f"校對版字幕 ({m_only})")
+                        st.text_area(
+                            "pr_srt",
+                            value=segments_to_srt(pr_wrapped),
+                            height=300,
+                            label_visibility="collapsed",
+                        )
         else:
             st.caption("原始版字幕預覽")
             st.text_area("srt_preview", value=srt_text, height=300, label_visibility="collapsed")
@@ -1443,25 +1827,62 @@ def _guess_original_video_for_proxy(proxy_path: Path) -> str:
     return ""
 
 
-def _segments_to_dataframe(segments: list[EditSegment]) -> pd.DataFrame:
+def _render_segments_html_table(segments: list[EditSegment], compact_ab: bool = False) -> None:
+    """Render analysis segments as a fixed-width HTML table so '判斷說明' gets full width and wraps cleanly."""
     label_display = {
-        "keep_key_technique": "🟢 保留重點 (keep)",
-        "cut_stutter_repeat": "🔴 口吃可刪 (cut)",
-        "review_uncertain": "🟡 待確認 (review)",
+        "keep_key_technique": "🟢 保留",
+        "cut_stutter_repeat": "🔴 可刪",
+        "review_uncertain": "🟡 確認",
     }
-    rows = []
+    w_idx, w_t, w_len, w_lbl = ("28px", "50px", "48px", "68px") if compact_ab else ("36px", "58px", "54px", "74px")
+    font_sz = "12.5px" if compact_ab else "13px"
+    pad = "6px 6px" if compact_ab else "7px 8px"
+
+    rows_html: list[str] = []
     for idx, seg in enumerate(segments, start=1):
-        rows.append(
-            {
-                "#": idx,
-                "開始 (s)": round(seg.start_sec, 2),
-                "結束 (s)": round(seg.end_sec, 2),
-                "長度 (s)": round(max(0.0, seg.end_sec - seg.start_sec), 2),
-                "標籤": label_display.get(seg.label, seg.label),
-                "判斷說明": seg.reason,
-            }
+        dur = max(0.0, seg.end_sec - seg.start_sec)
+        lbl = html.escape(label_display.get(seg.label, seg.label))
+        reason = html.escape(seg.reason)
+        bg = "background:rgba(128,128,128,0.05);" if idx % 2 == 0 else ""
+        rows_html.append(
+            f'<tr style="{bg}border-top:1px solid rgba(128,128,128,0.18);">'
+            f'<td style="padding:{pad};text-align:right;font-variant-numeric:tabular-nums;opacity:0.75;">{idx}</td>'
+            f'<td style="padding:{pad};text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap;">{seg.start_sec:.1f}s</td>'
+            f'<td style="padding:{pad};text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap;">{seg.end_sec:.1f}s</td>'
+            f'<td style="padding:{pad};text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap;">{dur:.1f}s</td>'
+            f'<td style="padding:{pad};white-space:nowrap;">{lbl}</td>'
+            f'<td style="padding:{pad};white-space:normal;word-break:break-word;line-height:1.45;">{reason}</td>'
+            f"</tr>"
         )
-    return pd.DataFrame(rows)
+
+    table_html = f"""
+    <div style="border:1px solid rgba(128,128,128,0.25);border-radius:8px;overflow:hidden;margin-bottom:12px;">
+      <table style="width:100%;table-layout:fixed;border-collapse:collapse;font-size:{font_sz};">
+        <colgroup>
+          <col style="width:{w_idx};">
+          <col style="width:{w_t};">
+          <col style="width:{w_t};">
+          <col style="width:{w_len};">
+          <col style="width:{w_lbl};">
+          <col style="width:auto;">
+        </colgroup>
+        <thead>
+          <tr style="background:rgba(128,128,128,0.10);text-align:left;">
+            <th style="padding:{pad};text-align:right;font-weight:600;">#</th>
+            <th style="padding:{pad};text-align:right;font-weight:600;">開始</th>
+            <th style="padding:{pad};text-align:right;font-weight:600;">結束</th>
+            <th style="padding:{pad};text-align:right;font-weight:600;">長度</th>
+            <th style="padding:{pad};font-weight:600;">標籤</th>
+            <th style="padding:{pad};font-weight:600;">判斷說明</th>
+          </tr>
+        </thead>
+        <tbody>
+          {"".join(rows_html)}
+        </tbody>
+      </table>
+    </div>
+    """
+    st.markdown(table_html, unsafe_allow_html=True)
 
 
 def _segment_stats(segments: list[EditSegment]) -> dict[str, tuple[int, float]]:
@@ -1477,18 +1898,18 @@ def _segment_stats(segments: list[EditSegment]) -> dict[str, tuple[int, float]]:
     return {k: (int(v[0]), round(v[1], 1)) for k, v in stats.items()}
 
 
-def _guess_compact_transcript_for_proxy(proxy_path: Path) -> Optional[Path]:
-    """Try to match a proxy file to its Module 2 *_compact.txt transcript in workspace/outputs."""
-    stem = proxy_path.stem
-    for suffix in ("_proxy_480p", "_proxy_720p"):
-        if stem.endswith(suffix):
-            stem = stem[: -len(suffix)]
-            break
-    for cand_name in (f"{stem}_proofread_compact.txt", f"{stem}_compact.txt"):
-        cand = OUTPUTS_DIR / cand_name
-        if cand.is_file():
-            return cand
-    return None
+def _guess_subtitle_for_proxy(proxy_path: Path) -> Optional[Path]:
+    """Match a proxy file to its best Module 2 .srt subtitle (preferring newest proofread variant)."""
+    stem = _canonical_stem(proxy_path)
+    all_srts = sorted(
+        OUTPUTS_DIR.glob(f"{stem}*.srt"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if not all_srts:
+        return None
+    proofread = [p for p in all_srts if p.name != f"{stem}.srt"]
+    return proofread[0] if proofread else all_srts[0]
 
 
 def _render_cost_estimate_box(
@@ -1554,41 +1975,67 @@ def _render_cost_estimate_box(
             st.caption("計費說明：" + " ｜ ".join(dict.fromkeys(notes)) + "（若在免費額度內則實際為 $0）")
 
 
-def _render_analysis_run_card(run: AnalysisRun, key_prefix: str, compact_ab: bool = False) -> None:
+def _render_analysis_run_card(
+    run: AnalysisRun,
+    key_prefix: str,
+    title: str = "",
+    compact_ab: bool = False,
+) -> None:
     stats = _segment_stats(run.segments)
     keep_n, keep_s = stats["keep_key_technique"]
     cut_n, cut_s = stats["cut_stutter_repeat"]
     rev_n, rev_s = stats["review_uncertain"]
     total_tok = run.token_usage.get("total_token_count", 0)
-    cost_part = f" · ${run.estimated_cost_usd:.4f}" if run.estimated_cost_usd else ""
-    perf_text = f"{run.elapsed_sec}s · {total_tok:,} tok{cost_part}" if total_tok else f"{run.elapsed_sec}s"
+    cost_str = f"${run.estimated_cost_usd:.4f}" if run.estimated_cost_usd else "$0.0000"
 
-    # Compact stats grid that never truncates with "..." even in 2-column A/B view
+    if compact_ab:
+        perf_html = (
+            f"{run.elapsed_sec:.2f}s / {total_tok:,} tok / {cost_str}"
+            if total_tok
+            else f"{run.elapsed_sec:.2f}s"
+        )
+    else:
+        perf_html = (
+            f"耗時：{run.elapsed_sec:.2f}s ｜ 用量：{total_tok:,} tok / {cost_str}"
+            if total_tok
+            else f"耗時：{run.elapsed_sec:.2f}s"
+        )
+
+    # Header bar with performance & token/cost aligned neatly on the right
+    if title:
+        st.markdown(
+            f"""
+            <div style="display:flex;justify-content:space-between;align-items:baseline;
+                        flex-wrap:wrap;gap:8px;margin:4px 0 8px 0;">
+              <div style="font-size:1.05rem;font-weight:600;">{title}</div>
+              <div style="font-size:0.84rem;opacity:0.78;white-space:nowrap;">{html.escape(perf_html)}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    # Single-row 3-column stats bar (Keep / Cut / Review)
     st.markdown(
         f"""
-        <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-bottom:10px;">
-          <div style="padding:8px 10px;border:1px solid rgba(128,128,128,0.25);border-radius:8px;font-size:13px;">
+        <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-bottom:10px;">
+          <div style="padding:7px 10px;border:1px solid rgba(34,197,94,0.35);border-radius:8px;">
             <div style="opacity:0.75;font-size:12px;">🟢 保留重點</div>
-            <div style="font-weight:600;font-size:15px;">{keep_n} 段（{keep_s}s）</div>
+            <div style="font-weight:600;font-size:14px;">{keep_n} 段（{keep_s}s）</div>
           </div>
-          <div style="padding:8px 10px;border:1px solid rgba(128,128,128,0.25);border-radius:8px;font-size:13px;">
+          <div style="padding:7px 10px;border:1px solid rgba(239,68,68,0.35);border-radius:8px;">
             <div style="opacity:0.75;font-size:12px;">🔴 口吃可刪</div>
-            <div style="font-weight:600;font-size:15px;">{cut_n} 段（{cut_s}s）</div>
+            <div style="font-weight:600;font-size:14px;">{cut_n} 段（{cut_s}s）</div>
           </div>
-          <div style="padding:8px 10px;border:1px solid rgba(128,128,128,0.25);border-radius:8px;font-size:13px;">
+          <div style="padding:7px 10px;border:1px solid rgba(234,179,8,0.40);border-radius:8px;">
             <div style="opacity:0.75;font-size:12px;">🟡 待確認</div>
-            <div style="font-weight:600;font-size:15px;">{rev_n} 段（{rev_s}s）</div>
-          </div>
-          <div style="padding:8px 10px;border:1px solid rgba(128,128,128,0.25);border-radius:8px;font-size:13px;">
-            <div style="opacity:0.75;font-size:12px;">⏱️ 耗時 / 用量</div>
-            <div style="font-weight:600;font-size:14px;">{html.escape(perf_text)}</div>
+            <div style="font-weight:600;font-size:14px;">{rev_n} 段（{rev_s}s）</div>
           </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    # Fixed-height summary box in A/B mode so left & right tables always stay horizontally aligned
+    # Fixed-height summary box in A/B mode so left & right tables stay horizontally aligned
     summary_text = html.escape(run.summary) if run.summary else "（無摘要）"
     box_height = "height:108px;overflow-y:auto;" if compact_ab else ""
     st.markdown(
@@ -1603,11 +2050,7 @@ def _render_analysis_run_card(run: AnalysisRun, key_prefix: str, compact_ab: boo
     )
 
     if run.segments:
-        st.dataframe(
-            _segments_to_dataframe(run.segments),
-            use_container_width=True,
-            hide_index=True,
-        )
+        _render_segments_html_table(run.segments, compact_ab=compact_ab)
     else:
         st.warning("此分析結果未回傳任何片段。")
 
@@ -1721,39 +2164,54 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
                 st.warning("提醒：此原片路徑目前在本機找不到，匯出 XML 前請確認路徑正確。")
 
         st.divider()
-        st.subheader("2. 附加逐字稿與剪輯重點 Prompt（選填）")
-        compact_files = sorted(
-            OUTPUTS_DIR.glob("*_compact.txt"),
+        st.subheader("2. 附加逐字稿與剪輯重點 Prompt")
+        srt_files = sorted(
+            OUTPUTS_DIR.glob("*.srt"),
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )
-        t_col1, t_col2 = st.columns([1.2, 1.8])
-        with t_col1:
-            default_tr = _guess_compact_transcript_for_proxy(selected_proxy) if selected_proxy else None
-            tr_options = ["（不附加逐字稿）"] + [str(p) for p in compact_files]
-            default_tr_idx = tr_options.index(str(default_tr)) if (default_tr and str(default_tr) in tr_options) else 0
-            transcript_choice = st.selectbox(
-                "附加模組 2 精簡時間戳逐字稿（已自動配對）",
-                options=tr_options,
-                index=default_tr_idx,
-                format_func=lambda x: x if x.startswith("（") else Path(x).name,
-                key="tab3_transcript_select",
-            )
-            if not transcript_choice.startswith("（"):
-                transcript_text = Path(transcript_choice).read_text(encoding="utf-8")
-                st.caption(f"已載入逐字稿（{len(transcript_text.splitlines())} 行）")
-        with t_col2:
-            tpl_name = st.selectbox(
-                "剪輯重點 Prompt 範本",
-                options=list(DEFAULT_PROMPT_TEMPLATES.keys()),
-                key="tab3_prompt_tpl",
-            )
-            prompt_instruction = st.text_area(
-                "剪輯分析指示（可自由微調）",
-                value=DEFAULT_PROMPT_TEMPLATES[tpl_name],
-                height=105,
-                key="tab3_prompt_text",
-            )
+        default_tr = _guess_subtitle_for_proxy(selected_proxy) if selected_proxy else None
+        tr_options = ["（不附加逐字稿）"] + [str(p) for p in srt_files]
+        default_tr_idx = tr_options.index(str(default_tr)) if (default_tr and str(default_tr) in tr_options) else 0
+
+        # Pre-check format of currently selected subtitle so any error badge renders right beside title
+        cur_tr_key = st.session_state.get("tab3_transcript_select", tr_options[default_tr_idx])
+        tr_format_error = False
+        if isinstance(cur_tr_key, str) and not cur_tr_key.startswith("（") and Path(cur_tr_key).is_file():
+            preview_txt = Path(cur_tr_key).read_text(encoding="utf-8", errors="replace")
+            tr_format_error = not _is_valid_subtitle_file(preview_txt)
+
+        tr_label = "附加逐字稿" + ("　⚠️ 格式不符（缺少有效時間戳）" if tr_format_error else "")
+        transcript_choice = st.selectbox(
+            tr_label,
+            options=tr_options,
+            index=default_tr_idx,
+            format_func=lambda x: x if x.startswith("（") else Path(x).name,
+            key="tab3_transcript_select",
+        )
+        if not transcript_choice.startswith("（") and Path(transcript_choice).is_file():
+            transcript_text = _load_transcript_for_gemini(Path(transcript_choice))
+
+        tpl_keys = list(DEFAULT_PROMPT_TEMPLATES.keys())
+        if "tab3_prompt_text" not in st.session_state:
+            st.session_state["tab3_prompt_text"] = DEFAULT_PROMPT_TEMPLATES[tpl_keys[0]]
+
+        def _sync_single_prompt() -> None:
+            chosen = st.session_state.get("tab3_prompt_tpl", tpl_keys[0])
+            st.session_state["tab3_prompt_text"] = DEFAULT_PROMPT_TEMPLATES.get(chosen, "")
+
+        st.selectbox(
+            "剪輯指示",
+            options=tpl_keys,
+            on_change=_sync_single_prompt,
+            key="tab3_prompt_tpl",
+        )
+        prompt_instruction = st.text_area(
+            "剪輯指示內容",
+            height=105,
+            label_visibility="collapsed",
+            key="tab3_prompt_text",
+        )
     else:
         st.subheader("1. 批次選取代理影片（自動配對原片與逐字稿）")
         if not proxies:
@@ -1767,37 +2225,52 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
                 format_func=lambda p: f"{p.name} ({_format_size(p.stat().st_size)})",
                 key="tab3_batch_proxies",
             )
-            auto_attach_tr = st.checkbox("自動附加同前綴的模組 2 精簡逐字稿（若有）", value=True, key="tab3_batch_tr")
+            auto_attach_tr = st.checkbox("自動附加同前綴的模組 2 字幕檔 .srt（若有）", value=True, key="tab3_batch_tr")
             preview_rows = []
             for pp in chosen_proxies:
                 orig_match = _guess_original_video_for_proxy(pp) or str(pp)
-                tr_match = _guess_compact_transcript_for_proxy(pp) if auto_attach_tr else None
+                tr_match = _guess_subtitle_for_proxy(pp) if auto_attach_tr else None
                 batch_items.append((pp, orig_match, tr_match))
                 preview_rows.append({
                     "代理影片": pp.name,
                     "配對原片": Path(orig_match).name,
-                    "配對逐字稿": tr_match.name if tr_match else "（無）",
+                    "配對字幕": tr_match.name if tr_match else "（無）",
                 })
             if preview_rows:
                 st.dataframe(pd.DataFrame(preview_rows), use_container_width=True, hide_index=True)
 
         st.subheader("2. 批次共用剪輯重點 Prompt")
-        tpl_name = st.selectbox(
-            "剪輯重點 Prompt 範本",
-            options=list(DEFAULT_PROMPT_TEMPLATES.keys()),
+        tpl_keys = list(DEFAULT_PROMPT_TEMPLATES.keys())
+        if "tab3_batch_prompt_text" not in st.session_state:
+            st.session_state["tab3_batch_prompt_text"] = DEFAULT_PROMPT_TEMPLATES[tpl_keys[0]]
+
+        def _sync_batch_prompt() -> None:
+            chosen = st.session_state.get("tab3_batch_prompt_tpl", tpl_keys[0])
+            st.session_state["tab3_batch_prompt_text"] = DEFAULT_PROMPT_TEMPLATES.get(chosen, "")
+
+        st.selectbox(
+            "剪輯指示",
+            options=tpl_keys,
+            on_change=_sync_batch_prompt,
             key="tab3_batch_prompt_tpl",
         )
         prompt_instruction = st.text_area(
-            "剪輯分析指示",
-            value=DEFAULT_PROMPT_TEMPLATES[tpl_name],
+            "批次剪輯指示內容",
             height=95,
+            label_visibility="collapsed",
             key="tab3_batch_prompt_text",
         )
 
     st.divider()
-    st.subheader("3. 模型、分析模式與 Flex 計費設定")
+    st.subheader("3. AI 分析設定")
 
-    a_col1, a_col2, a_col3 = st.columns([1.4, 1.5, 1.1])
+    enable_ab = False
+    model_b = GEMINI_MODEL_OPTIONS[1]
+    mode_b = "static_1fps"
+    auto_export_xml = True
+    batch_auto_cut = False
+
+    a_col1, a_col2, a_col3 = st.columns([1.3, 1.5, 1.2], vertical_alignment="bottom")
     with a_col1:
         model_a = st.selectbox(
             "主要模型" + ("（方案 A）" if tab3_workflow.startswith("單一") else ""),
@@ -1818,23 +2291,21 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
         use_flex = st.checkbox(
             "⚡ Flex 省錢模式（50% off）",
             value=(not tab3_workflow.startswith("單一")),
-            help="使用 Gemini Flex 計費層（直接半價，同步回傳但延遲約 1～15 分鐘，非常適合批次長片）。",
+            help="使用 Gemini Flex 計費層（直接半價，延遲約 1～15 分鐘）。",
             key="tab3_use_flex",
         )
         service_tier = "flex" if use_flex else "standard"
-
-    enable_ab = False
-    model_b = GEMINI_MODEL_OPTIONS[1]
-    mode_b = "static_1fps"
-    auto_export_xml = True
-    batch_auto_cut = False
+        if tab3_workflow.startswith("單一"):
+            enable_ab = st.checkbox(
+                "啟用 A/B 雙組對照測試",
+                value=False,
+                help="共用單次影片上傳，同時執行方案 A 與 B。",
+                key="tab3_enable_ab",
+            )
+        else:
+            auto_export_xml = st.checkbox("完成後自動匯出 Premiere XML", value=True, key="tab3_batch_xml")
 
     if tab3_workflow.startswith("單一"):
-        enable_ab = st.checkbox(
-            "啟用 A/B 雙組對照測試（共用單次影片上傳，比較兩個模型或模式）",
-            value=False,
-            key="tab3_enable_ab",
-        )
         if enable_ab:
             b_col1, b_col2 = st.columns(2)
             with b_col1:
@@ -1853,16 +2324,12 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
                     key="tab3_mode_b",
                 )
     else:
-        bx1, bx2 = st.columns(2)
-        with bx1:
-            auto_export_xml = st.checkbox("每支分析完成自動匯出 Premiere Pro XML", value=True, key="tab3_batch_xml")
-        with bx2:
-            batch_auto_cut = st.checkbox(
-                "附帶綠色保留片段粗剪軌",
-                value=False,
-                disabled=not auto_export_xml,
-                key="tab3_batch_autocut",
-            )
+        batch_auto_cut = st.checkbox(
+            "附帶綠色保留片段粗剪軌",
+            value=False,
+            disabled=not auto_export_xml,
+            key="tab3_batch_autocut",
+        )
 
     # Live pre-call Token & Cost estimation card
     if tab3_workflow.startswith("單一") and selected_proxy:
@@ -1871,7 +2338,7 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
         _render_cost_estimate_box([dur], cfgs, service_tier, transcript_chars=len(transcript_text))
     elif not tab3_workflow.startswith("單一") and batch_items:
         durs = [_cached_probe_duration(str(pp), pp.stat().st_mtime) for pp, _, _ in batch_items]
-        tr_chars = sum(len(tr.read_text(encoding="utf-8")) for _, _, tr in batch_items if tr and tr.is_file())
+        tr_chars = sum(len(_load_transcript_for_gemini(tr)) for _, _, tr in batch_items if tr and tr.is_file())
         _render_cost_estimate_box(durs, [(model_a, mode_a)], service_tier, transcript_chars=tr_chars)
 
     if tab3_workflow.startswith("單一"):
@@ -1937,8 +2404,8 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
             if restored_gem_caption:
                 st.caption(restored_gem_caption)
             for idx, run in enumerate(last_runs):
-                st.markdown(f"#### 方案 {chr(65 + idx)}：`{run.model}`｜`{run.mode}`｜`{run.service_tier}`")
-                _render_analysis_run_card(run, key_prefix=f"tab3_run_{idx}", compact_ab=False)
+                run_title = f"方案 {chr(65 + idx)}：<code>{html.escape(run.model)}</code>｜<code>{html.escape(run.mode)}</code>"
+                _render_analysis_run_card(run, key_prefix=f"tab3_run_{idx}", title=run_title, compact_ab=False)
     else:
         can_batch = bool(gem_ready and len(batch_items) > 0)
         run_batch_gem = st.button(
@@ -1960,7 +2427,7 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
                     status_box.info(f"[{_i + 1}/{total}] {_name} — {msg}")
 
                 try:
-                    tr_txt = tr_p.read_text(encoding="utf-8") if (tr_p and tr_p.is_file()) else ""
+                    tr_txt = _load_transcript_for_gemini(tr_p) if (tr_p and tr_p.is_file()) else ""
                     run = analyze_video(
                         proxy_video_path=pp,
                         original_video_path=orig_p,
@@ -2040,15 +2507,28 @@ def _render_tab4_ab_and_exports() -> None:
 
             if file_a == file_b:
                 st.caption("目前左右選擇相同檔案；累積兩組以上分析 JSON 後即可並列對照差異。")
-                _render_analysis_run_card(run_a, key_prefix="tab4_single")
+                _render_analysis_run_card(
+                    run_a,
+                    key_prefix="tab4_single",
+                    title=f"方案 A：<code>{html.escape(run_a.model)}</code> / <code>{html.escape(run_a.mode)}</code>",
+                    compact_ab=False,
+                )
             else:
                 left, right = st.columns(2)
                 with left:
-                    st.markdown(f"#### 方案 A：`{run_a.model}` / `{run_a.mode}`")
-                    _render_analysis_run_card(run_a, key_prefix="tab4_a", compact_ab=True)
+                    _render_analysis_run_card(
+                        run_a,
+                        key_prefix="tab4_a",
+                        title=f"方案 A：<code>{html.escape(run_a.model)}</code> / <code>{html.escape(run_a.mode)}</code>",
+                        compact_ab=True,
+                    )
                 with right:
-                    st.markdown(f"#### 方案 B：`{run_b.model}` / `{run_b.mode}`")
-                    _render_analysis_run_card(run_b, key_prefix="tab4_b", compact_ab=True)
+                    _render_analysis_run_card(
+                        run_b,
+                        key_prefix="tab4_b",
+                        title=f"方案 B：<code>{html.escape(run_b.model)}</code> / <code>{html.escape(run_b.mode)}</code>",
+                        compact_ab=True,
+                    )
         except Exception as exc:
             st.error(f"讀取分析 JSON 失敗：{exc}")
 
@@ -2071,16 +2551,23 @@ def _render_tab4_ab_and_exports() -> None:
         for idx, fpath in enumerate(all_outputs[:20]):
             stat = fpath.stat()
             ts = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M")
-            c_name, c_meta, c_open, c_dir = st.columns([3.6, 1.5, 0.85, 0.85], vertical_alignment="center")
+            c_name, c_meta, c_open, c_dir, c_del = st.columns([3.4, 1.4, 0.8, 0.8, 0.55], vertical_alignment="center")
             c_name.markdown(f"`{fpath.name}`")
             c_meta.caption(f"{_format_size(stat.st_size)}｜{ts}")
             if c_open.button("📂 開啟", key=f"tab4_open_{idx}_{fpath.name}", use_container_width=True):
                 _open_local_file(fpath)
             if c_dir.button("📁 位置", key=f"tab4_dir_{idx}_{fpath.name}", use_container_width=True):
                 _reveal_in_explorer(fpath)
+            with c_del.popover("🗑️", use_container_width=True):
+                st.caption(f"確定永久刪除 `{fpath.name}`？")
+                if st.button("確認刪除", type="primary", key=f"tab4_del_{idx}_{fpath.name}", use_container_width=True):
+                    fpath.unlink(missing_ok=True)
+                    st.toast(f"已刪除 {fpath.name}", icon="🗑️")
+                    st.rerun()
 
 
 def main() -> None:
+    _inject_ui_css()
     env_status = _render_sidebar()
 
     tab1, tab2, tab3, tab4 = st.tabs(
