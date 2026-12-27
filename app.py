@@ -1257,60 +1257,77 @@ def _render_glossary_manager() -> list[str]:
             else:
                 st.toast("輸入的詞彙皆已存在於此辭庫中", icon="ℹ️")
 
-    # Removable Tag Chips (compact inline when <=40 terms; searchable expander when >40 so 800+ terms never bloat UI)
+    # Scrollable removable tag-pills panel (never triggers multiselect "No results" and always scrolls cleanly)
     rev = st.session_state.get("tab2_glossary_rev", 0)
     if not current_terms:
         st.caption("目前此分類尚無專有名詞，請於上方輸入框新增。")
         return []
 
-    if len(current_terms) <= 40:
-        kept_terms = st.multiselect(
-            f"已收錄詞彙（共 {len(current_terms)} 筆｜點標籤 × 單筆移除）",
-            options=current_terms,
-            default=current_terms,
-            key=f"tab2_gl_chips_{active_cat}_{rev}",
-        )
-        if len(kept_terms) != len(current_terms):
-            removed = [t for t in current_terms if t not in set(kept_terms)]
-            save_local_glossary(kept_terms, category=active_cat)
-            st.session_state["tab2_glossary_rev"] = rev + 1
-            st.toast(f"已移除：{'、'.join(removed)}", icon="🗑️")
-            st.rerun()
-        return kept_terms
-
     st.caption(
-        f"📚 已收錄 **{len(current_terms)} 筆**（已自動去重｜Whisper 自動精選罕見字代表詞 ≤180 token，本地校對自動依發音動態篩選 Top 50 相關詞）"
+        f"📚 已收錄 **{len(current_terms)} 筆**（已自動去重｜Whisper 自動壓縮至 ≤180 token，本地校對逐批動態篩選 Top 15 相關詞）"
     )
-    with st.expander(f"🏷️ 搜尋或單筆移除詞彙（共 {len(current_terms)} 筆）", expanded=False):
-        q = st.text_input(
+    with st.expander(f"🏷️ 檢視／搜尋／移除詞彙（共 {len(current_terms)} 筆）", expanded=(len(current_terms) <= 25)):
+        s_col, d_col = st.columns([3.8, 1.3], vertical_alignment="bottom")
+        q = s_col.text_input(
             "搜尋詞彙",
-            placeholder="輸入關鍵字篩選（留空顯示前 60 筆）",
+            placeholder="輸入關鍵字篩選（留空顯示全部，可上下滾動）",
             label_visibility="collapsed",
             key=f"tab2_gl_search_{active_cat}",
         ).strip()
-        if q:
-            visible_terms = [t for t in current_terms if q.lower() in t.lower()]
-        else:
-            visible_terms = current_terms[:60]
+        visible_terms = [t for t in current_terms if q.lower() in t.lower()] if q else current_terms
 
+        marked_to_remove: list[str] = []
         if not visible_terms:
             st.caption(f"找不到包含「{q}」的詞彙。")
         else:
-            note = f"符合「{q}」共 {len(visible_terms)} 筆" if q else f"顯示前 {len(visible_terms)} / {len(current_terms)} 筆（輸入關鍵字可精準定位）"
-            kept_vis = st.multiselect(
-                f"{note}｜點標籤 × 單筆移除",
-                options=visible_terms,
-                default=visible_terms,
-                key=f"tab2_gl_chips_{active_cat}_{rev}_{q}",
-            )
-            if len(kept_vis) != len(visible_terms):
-                removed_set = set(visible_terms) - set(kept_vis)
-                remaining_all = [t for t in current_terms if t not in removed_set]
-                save_local_glossary(remaining_all, category=active_cat)
-                st.session_state["tab2_glossary_rev"] = rev + 1
-                st.toast(f"已移除：{'、'.join(sorted(removed_set))}", icon="🗑️")
-                st.rerun()
+            box_h = min(240, max(96, ((len(visible_terms) + 4) // 5) * 42))
+            with st.container(height=box_h, border=True):
+                picked = st.pills(
+                    "點選欲移除的詞彙",
+                    options=visible_terms,
+                    selection_mode="multi",
+                    label_visibility="collapsed",
+                    key=f"tab2_gl_pills_{active_cat}_{rev}_{q}",
+                )
+                marked_to_remove = list(picked) if picked else []
+
+        if d_col.button(
+            f"🗑️ 移除所選（{len(marked_to_remove)}）",
+            type="secondary",
+            disabled=len(marked_to_remove) == 0,
+            use_container_width=True,
+            key=f"tab2_gl_del_btn_{active_cat}_{rev}",
+        ):
+            removed_set = set(marked_to_remove)
+            remaining_all = [t for t in current_terms if t not in removed_set]
+            save_local_glossary(remaining_all, category=active_cat)
+            st.session_state["tab2_glossary_rev"] = rev + 1
+            st.toast(f"已移除 {len(removed_set)} 筆詞彙", icon="🗑️")
+            st.rerun()
     return current_terms
+
+
+@st.dialog("已有部分校對紀錄")
+def _batch_proofread_confirm_dialog(model_name: str, existing_count: int, total_count: int) -> None:
+    st.write(
+        f"所選 **{total_count}** 檔中，已有 **{existing_count}** 檔使用 `{model_name}` 校對過，請選擇處理方式："
+    )
+    new_count = total_count - existing_count
+    c1, c2, c3 = st.columns(3)
+    if c1.button(
+        "僅校對新檔案",
+        type="primary",
+        use_container_width=True,
+        disabled=new_count == 0,
+        key="dlg_bpo_new_only",
+    ):
+        st.session_state["_batch_po_action"] = "new_only"
+        st.rerun()
+    if c2.button("全部校對", use_container_width=True, key="dlg_bpo_all"):
+        st.session_state["_batch_po_action"] = "all"
+        st.rerun()
+    if c3.button("取消", use_container_width=True, key="dlg_bpo_cancel"):
+        st.rerun()
 
 
 def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
@@ -1707,18 +1724,39 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
             status_box.success(f"批次轉錄完成（共 {total} 檔）！")
             st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
-        if run_batch_proofread_only and selected_batch_inputs and ollama_model:
-            targets: list[tuple[Path, Path]] = []
-            for item_path in selected_batch_inputs:
-                tr_json = OUTPUTS_DIR / f"{_canonical_stem(item_path)}_transcript.json"
-                if tr_json.is_file():
-                    targets.append((item_path, tr_json))
+        # Gather persisted records for currently selected batch items
+        batch_records: list[tuple[Path, Path, TranscriptResult]] = []
+        for item_path in selected_batch_inputs:
+            tr_json = OUTPUTS_DIR / f"{_canonical_stem(item_path)}_transcript.json"
+            if tr_json.is_file():
+                try:
+                    tr_obj = TranscriptResult.model_validate_json(tr_json.read_text(encoding="utf-8"))
+                    if tr_obj.proofread_model and tr_obj.proofread_segments and tr_obj.proofread_model not in tr_obj.proofread_variants:
+                        tr_obj.proofread_variants[tr_obj.proofread_model] = tr_obj.proofread_segments
+                    batch_records.append((item_path, tr_json, tr_obj))
+                except Exception:
+                    pass
+
+        po_action = st.session_state.pop("_batch_po_action", None)
+        if run_batch_proofread_only and batch_records and ollama_model:
+            existing_cnt = sum(1 for _, _, tr_o in batch_records if ollama_model in tr_o.proofread_variants)
+            if existing_cnt > 0:
+                _batch_proofread_confirm_dialog(ollama_model, existing_cnt, len(batch_records))
+            else:
+                po_action = "all"
+
+        if po_action in ("new_only", "all") and batch_records and ollama_model:
+            targets = [
+                (ip, tj, tr_o)
+                for ip, tj, tr_o in batch_records
+                if (po_action == "all" or ollama_model not in tr_o.proofread_variants)
+            ]
             if targets:
                 progress_bar = st.progress(0.0)
                 status_box = st.empty()
                 rows = []
                 total = len(targets)
-                for idx, (item_path, tr_json) in enumerate(targets):
+                for idx, (item_path, _tr_json, tr_obj) in enumerate(targets):
                     t0 = time.perf_counter()
 
                     def _bpo_cb(ratio: float, msg: str, _i: int = idx, _name: str = item_path.name) -> None:
@@ -1727,7 +1765,6 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
                         status_box.info(f"[{_i + 1}/{total}] {_name} — {msg}（總進度 {overall * 100:.0f}%）")
 
                     try:
-                        tr_obj = TranscriptResult.model_validate_json(tr_json.read_text(encoding="utf-8"))
                         tr_obj.proofread_model = ollama_model
                         tr_obj.proofread_segments = proofread_with_ollama(
                             tr_obj.segments,
@@ -1762,6 +1799,69 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
                 progress_bar.progress(1.0)
                 status_box.success(f"批次本地校對完成（共 {total} 檔）！")
                 st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+        # Persistent batch history & quick multi-model comparison view
+        refreshed_records: list[tuple[Path, Path, TranscriptResult]] = []
+        for item_path in selected_batch_inputs:
+            tr_json = OUTPUTS_DIR / f"{_canonical_stem(item_path)}_transcript.json"
+            if tr_json.is_file():
+                try:
+                    tr_obj = TranscriptResult.model_validate_json(tr_json.read_text(encoding="utf-8"))
+                    if tr_obj.proofread_model and tr_obj.proofread_segments and tr_obj.proofread_model not in tr_obj.proofread_variants:
+                        tr_obj.proofread_variants[tr_obj.proofread_model] = tr_obj.proofread_segments
+                    refreshed_records.append((item_path, tr_json, tr_obj))
+                except Exception:
+                    pass
+
+        if refreshed_records:
+            st.divider()
+            st.subheader(f"5. 批次執行紀錄（{len(refreshed_records)} / {len(selected_batch_inputs)} 檔已有紀錄）")
+            hist_rows = []
+            for ip, tj, tr_o in refreshed_records:
+                ts = datetime.fromtimestamp(tj.stat().st_mtime).strftime("%m-%d %H:%M")
+                models_done = "、".join(tr_o.proofread_variants.keys()) if tr_o.proofread_variants else "（尚未校對）"
+                hist_rows.append({
+                    "檔案": ip.name,
+                    "時長": f"{tr_o.duration_sec:.1f}s",
+                    "Whisper 模型": tr_o.model_name,
+                    "已校對模型": models_done,
+                    "更新時間": ts,
+                })
+            st.dataframe(pd.DataFrame(hist_rows), use_container_width=True, hide_index=True)
+
+            rec_map = {ip.name: (ip, tj, tr_o) for ip, tj, tr_o in refreshed_records}
+            picked_name = st.selectbox(
+                "選擇檔案檢視多模型字幕對照：",
+                options=list(rec_map.keys()),
+                key="tab2_batch_preview_file",
+            )
+            p_ip, _p_tj, p_tr = rec_map[picked_name]
+            p_variants = dict(p_tr.proofread_variants)
+            if p_variants:
+                cmp_models = list(p_variants.keys())[:2]
+                aligned_rows = align_subtitle_variants(
+                    p_tr.segments,
+                    {m: p_variants[m] for m in cmp_models},
+                    max_chars=max_chars,
+                )
+                if aligned_rows:
+                    col_cfg: dict[str, object] = {
+                        "時間": st.column_config.TextColumn("時間軸", width=118),
+                        "原始字幕 (Whisper)": st.column_config.TextColumn("原始字幕 (Whisper)", width="medium"),
+                    }
+                    for m in cmp_models:
+                        col_cfg[m] = st.column_config.TextColumn(f"校對版 ({m})", width="medium")
+                    st.dataframe(
+                        pd.DataFrame(aligned_rows),
+                        use_container_width=True,
+                        hide_index=True,
+                        height=320,
+                        column_config=col_cfg,
+                    )
+            else:
+                st.caption("此檔案尚未執行本地模型校對，顯示原始 Whisper 字幕：")
+                raw_wr = split_segments_by_max_chars(p_tr.segments, max_chars=max_chars)
+                st.text_area("batch_raw_srt", value=segments_to_srt(raw_wr), height=240, label_visibility="collapsed")
         return
 
     if run_proofread_only and persisted_tr and ollama_model:

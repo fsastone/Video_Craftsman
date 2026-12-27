@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import math
 import os
 import re
 import subprocess
@@ -189,6 +190,16 @@ def _text_visual_length(text: str) -> int:
     return len(text.strip())
 
 
+_TRAILING_MODAL_RE = re.compile(r"([啊嘛呢喔啦欸耶]+)(?=[，。！？、；：,.!?;:\s]|$)")
+
+
+def _strip_modal_particles(text: str) -> str:
+    """Always strip trailing/clause-end spoken modal particles (啊/嘛/呢/喔/啦/欸/耶) for clean subtitles."""
+    cleaned = _TRAILING_MODAL_RE.sub("", text)
+    cleaned = re.sub(r"([，、；：,;:])\1+", r"\1", cleaned)
+    return _clean_text(cleaned)
+
+
 def split_segments_by_max_chars(
     segments: list[TranscriptSegment],
     max_chars: int = 15,
@@ -289,18 +300,50 @@ def split_segments_by_max_chars(
 
 
 def _split_text_chunks(text: str, max_chars: int) -> list[str]:
-    """Split text cleanly along Chinese/English punctuation, then hard-wrap if needed."""
-    parts = [p.strip() for p in re.split(r"(?<=[，。！？、；：,.!?;:])", text) if p.strip()]
+    """Split text cleanly along punctuation, or near balanced semantic boundaries (avoiding tiny orphans)."""
+    cleaned = text.strip()
+    if not cleaned:
+        return []
+    if len(cleaned) <= max_chars + 2:
+        return [cleaned]
+
+    parts = [p.strip() for p in re.split(r"(?<=[，。！？、；：,.!?;:])", cleaned) if p.strip()]
     chunks: list[str] = []
     cur = ""
     for part in parts:
-        if len(part) > max_chars:
+        if len(part) > max_chars + 2:
             if cur:
                 chunks.append(cur)
                 cur = ""
-            for i in range(0, len(part), max_chars):
-                chunks.append(part[i : i + max_chars].strip())
-        elif len(cur) + len(part) <= max_chars:
+            # Split long unpunctuated clause into balanced halves near natural Chinese break chars
+            rem = part
+            while len(rem) > max_chars + 2:
+                target_mid = max(len(rem) // 2, len(rem) - max_chars)
+                lo = max(4, min(target_mid - 3, max_chars - 5))
+                hi = min(len(rem) - 4, max_chars)
+                split_at = hi
+                # Prefer breaking right BEFORE a preposition/verb/conjunction or right AFTER 的/了/過
+                best_pos = -1
+                best_dist = 999
+                mid = len(rem) // 2
+                for pos in range(lo, hi + 1):
+                    ch_prev = rem[pos - 1]
+                    ch_curr = rem[pos]
+                    if ch_prev in "了過著地" or ch_curr in "在把跟和就也會要是到從往再把這那":
+                        dist = abs(pos - mid)
+                        if dist < best_dist:
+                            best_dist = dist
+                            best_pos = pos
+                if best_pos > 0:
+                    split_at = best_pos
+                else:
+                    # Balanced cut so we never emit an ugly 2-3 char orphan tail
+                    split_at = min(max_chars, max(len(rem) // 2, len(rem) - max_chars))
+                chunks.append(rem[:split_at].strip())
+                rem = rem[split_at:].strip()
+            if rem:
+                chunks.append(rem)
+        elif len(cur) + len(part) <= max_chars + 1:
             cur += part
         else:
             if cur:
@@ -309,6 +352,61 @@ def _split_text_chunks(text: str, max_chars: int) -> list[str]:
     if cur:
         chunks.append(cur)
     return [c for c in chunks if c]
+
+
+def _merge_short_fragments(
+    segments: list[TranscriptSegment],
+    max_chars: int = 18,
+    max_gap_sec: float = 0.55,
+) -> list[TranscriptSegment]:
+    """Merge consecutive short/incomplete Whisper fragments into complete readable sentences."""
+    if not segments:
+        return []
+    merged: list[TranscriptSegment] = []
+    for seg in segments:
+        text = _clean_text(seg.text)
+        if not text:
+            continue
+        if merged:
+            prev = merged[-1]
+            gap = seg.start - prev.end
+            prev_ends_sentence = bool(prev.text and prev.text[-1] in "。！？?!")
+            combined = _clean_text(prev.text + ("，" if prev.text[-1] not in "，、；：,;" else "") + text)
+            # Merge if closely spoken, previous line wasn't a finished sentence, and combined fits neatly
+            should_merge = (
+                gap <= max_gap_sec
+                and not prev_ends_sentence
+                and _text_visual_length(combined) <= max_chars + 2
+                and (
+                    _text_visual_length(prev.text) <= 8
+                    or _text_visual_length(text) <= 7
+                    or prev.text[-1] not in "，、；：,;"
+                )
+            )
+            if should_merge:
+                # If previous ended without punctuation and gap is tiny (<0.18s), join directly without comma
+                joiner = "" if (gap < 0.18 and prev.text[-1] not in "，、；：,;") else (
+                    "" if prev.text[-1] in "，、；：,;" else "，"
+                )
+                prev.text = _clean_text(prev.text + joiner + text)
+                prev.end = max(prev.end, seg.end)
+                if prev.words and seg.words:
+                    prev.words = list(prev.words) + list(seg.words)
+                else:
+                    prev.words = []
+                continue
+        merged.append(
+            TranscriptSegment(
+                index=len(merged) + 1,
+                start=seg.start,
+                end=seg.end,
+                text=text,
+                words=list(seg.words),
+            )
+        )
+    for i, item in enumerate(merged, start=1):
+        item.index = i
+    return merged
 
 
 def segments_to_srt(segments: list[TranscriptSegment]) -> str:
@@ -448,11 +546,15 @@ def _normalize_taiwan_pinyin(syllable: str) -> str:
         s = "j" + s[1:]
     elif s.startswith("n"):
         s = "l" + s[1:]
+    elif s.startswith("r"):
+        s = "l" + s[1:]
     elif s.startswith("f"):
         s = "h" + s[1:]
-    # Front/back nasal merger (an/ang, en/eng, in/ing)
+    # Front/back nasal merger (an/ang, en/eng, in/ing) and Taiwan en<->un slip (e.g. 韌 ren <-> 輪 lun)
     if s.endswith(("ang", "eng", "ing")):
         s = s[:-1]
+    if s == "lun":
+        s = "len"
     return s
 
 
@@ -473,23 +575,81 @@ def _cjk_to_norm_syllables(text: str) -> tuple[list[str], list[str]]:
     return cjk_chars, norm
 
 
+def _query_free_vram_mb() -> Optional[int]:
+    """Query free NVIDIA GPU VRAM in MiB via nvidia-smi (<30ms), returning None if unavailable."""
+    try:
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        res = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            creationflags=creationflags,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            first = res.stdout.strip().splitlines()[0].strip()
+            return int(float(first))
+    except Exception:
+        pass
+    return None
+
+
+def select_dynamic_num_ctx(estimated_tokens: int = 1200) -> int:
+    """Pick the tightest safe Ollama num_ctx based on live free GPU VRAM to prevent RAM spillover.
+
+    Empirical RTX 4060 8GB sweep on qwen3.5:9b showed identical output across 2048–8192,
+    while 2048–6144 stay 100% GPU (5.18–5.31 GB) and 8192 spills to CPU RAM (87% GPU).
+    """
+    min_needed = 2048 if estimated_tokens <= 1700 else 3072
+    free_mb = _query_free_vram_mb()
+    if free_mb is None:
+        return min_needed
+    if free_mb >= 7000:
+        return max(min_needed, 4096)
+    if free_mb >= 6000:
+        return max(min_needed, 3072)
+    return min_needed
+
+
 def filter_glossary_by_phonetics(
     glossary_terms: list[str],
     transcript_text: str,
-    max_terms: int = 50,
+    max_terms: int = 15,
 ) -> list[str]:
-    """Dynamically retrieve the most phonetically relevant glossary terms for a transcript (<10ms).
+    """Retrieve the most phonetically relevant glossary terms using IDF-weighted fuzzy pinyin (<10ms).
 
-    Allows storing 800–3,000+ terms in one glossary while feeding only the top relevant ~20–50
-    candidates to Ollama, preventing VRAM bloat, slow prefill, and small-model attention dilution.
+    Uses Inverse Document Frequency (IDF) across glossary syllables so high-frequency generic
+    suffixes cannot trigger false-positive compound explosions; distinctive root syllables dominate.
     """
     terms = list(dict.fromkeys(t.strip() for t in glossary_terms if t.strip()))
-    if len(terms) <= max_terms or not transcript_text.strip():
-        return terms
+    if not terms or not transcript_text.strip():
+        return terms[:max_terms]
 
     tr_chars, tr_syls = _cjk_to_norm_syllables(transcript_text)
     if not tr_syls:
         return terms[:max_terms]
+
+    # Build a filler-stripped copy (skipping spoken '的') so inserted particles don't break alignment
+    paired_no_de = [(ch, sy) for ch, sy in zip(tr_chars, tr_syls) if ch != "的"]
+    if paired_no_de:
+        tr_chars = [p[0] for p in paired_no_de]
+        tr_syls = [p[1] for p in paired_no_de]
+
+    # Pre-compute normalized syllables & IDF weights across all glossary terms
+    parsed_terms: list[tuple[int, str, list[str], list[str]]] = []
+    syl_doc_freq: dict[str, int] = {}
+    for orig_idx, term in enumerate(terms):
+        t_chars, t_syls = _cjk_to_norm_syllables(term)
+        parsed_terms.append((orig_idx, term, t_chars, t_syls))
+        for unique_syl in set(t_syls):
+            syl_doc_freq[unique_syl] = syl_doc_freq.get(unique_syl, 0) + 1
+
+    total_terms = max(len(terms), 1)
+    idf: dict[str, float] = {
+        syl: math.log((total_terms + 1.0) / (df + 1.0)) + 0.35
+        for syl, df in syl_doc_freq.items()
+    }
 
     tr_len = len(tr_syls)
     syl_positions: dict[str, list[int]] = {}
@@ -502,62 +662,77 @@ def filter_glossary_by_phonetics(
     tr_joined = "".join(tr_chars)
     scored: list[tuple[float, int, str]] = []
 
-    for orig_idx, term in enumerate(terms):
-        t_chars, t_syls = _cjk_to_norm_syllables(term)
+    for orig_idx, term, t_chars, t_syls in parsed_terms:
         L = len(t_syls)
         if L == 0:
             if term.lower() in transcript_text.lower():
-                scored.append((2.0, orig_idx, term))
+                scored.append((2.5, orig_idx, term))
             continue
 
         t_joined = "".join(t_chars)
         if t_joined in tr_joined:
-            scored.append((2.4 + min(L, 5) * 0.05, orig_idx, term))
+            scored.append((3.0 + min(L, 5) * 0.05, orig_idx, term))
             continue
 
         if L == 1:
             continue
 
+        total_idf = sum(idf.get(s, 1.0) for s in t_syls)
+        if total_idf <= 0:
+            continue
+
         if L == 2:
             if (t_syls[0], t_syls[1]) in bigrams:
-                # Extra confidence if at least 1 exact CJK char aligns at a matching bigram
                 exact_bonus = 0.0
                 for pos in syl_positions.get(t_syls[0], ()):
                     if pos + 1 < tr_len and tr_syls[pos + 1] == t_syls[1]:
                         if tr_chars[pos] == t_chars[0] or tr_chars[pos + 1] == t_chars[1]:
                             exact_bonus = 0.35
                             break
-                scored.append((1.5 + exact_bonus, orig_idx, term))
+                scored.append((1.8 + exact_bonus, orig_idx, term))
             continue
 
-        # L >= 3: check candidate anchor windows around the first two syllables
+        # L >= 3: anchor candidate windows from distinctive syllables (top 2 highest-IDF syllables)
+        anchor_offsets = sorted(range(L), key=lambda k: -idf.get(t_syls[k], 1.0))[:2]
         cand_starts: set[int] = set()
-        for offset in range(min(2, L)):
+        for offset in anchor_offsets:
             for pos in syl_positions.get(t_syls[offset], ()):
                 st = pos - offset
                 if 0 <= st <= tr_len - L:
                     cand_starts.add(st)
-        # Also anchor from the last syllable in case the first char was misheard
-        for pos in syl_positions.get(t_syls[-1], ()):
-            st = pos - (L - 1)
-            if 0 <= st <= tr_len - L:
-                cand_starts.add(st)
 
-        best_ratio = 0.0
+        best_idf_ratio = 0.0
+        best_syl_ratio = 0.0
         best_char_hits = 0
         for st in cand_starts:
-            syl_hits = sum(1 for k in range(L) if tr_syls[st + k] == t_syls[k])
-            ratio = syl_hits / L
-            if ratio > best_ratio:
-                best_ratio = ratio
-                best_char_hits = sum(1 for k in range(L) if tr_chars[st + k] == t_chars[k])
-                if best_ratio >= 1.0 and best_char_hits >= 1:
-                    break
+            matched_idf = 0.0
+            syl_hits = 0
+            char_hits = 0
+            for k in range(L):
+                if tr_syls[st + k] == t_syls[k]:
+                    syl_hits += 1
+                    matched_idf += idf.get(t_syls[k], 1.0)
+                    if tr_chars[st + k] == t_chars[k]:
+                        char_hits += 1
+                elif (
+                    (tr_syls[st + k][:1] == t_syls[k][:1] and len(t_syls[k]) >= 2)
+                    or {tr_syls[st + k], t_syls[k]} in ({"yuan", "yun"}, {"juan", "jun"}, {"xuan", "xun"}, {"quan", "qun"})
+                ):
+                    # Partial credit for close initial/vowel glide (e.g. yuan<->yun, ji<->jin)
+                    is_glide = {tr_syls[st + k], t_syls[k]} in ({"yuan", "yun"}, {"juan", "jun"}, {"xuan", "xun"}, {"quan", "qun"})
+                    matched_idf += idf.get(t_syls[k], 1.0) * (0.70 if is_glide else 0.25)
 
-        if (L == 3 and best_ratio >= 0.99) or (L == 3 and best_ratio >= 0.66 and best_char_hits >= 1):
-            scored.append((1.3 + best_ratio * 0.6 + best_char_hits * 0.15, orig_idx, term))
-        elif L >= 4 and best_ratio >= 0.72:
-            scored.append((1.2 + best_ratio * 0.8 + best_char_hits * 0.12, orig_idx, term))
+            idf_ratio = matched_idf / total_idf
+            if idf_ratio > best_idf_ratio:
+                best_idf_ratio = idf_ratio
+                best_syl_ratio = syl_hits / L
+                best_char_hits = char_hits
+
+        # Require strong IDF-weighted root match (prevents generic suffixes alone from triggering!)
+        if L == 3 and (best_syl_ratio >= 0.99 or (best_syl_ratio >= 0.66 and best_idf_ratio >= 0.64)):
+            scored.append((1.4 + best_idf_ratio * 0.9 + best_char_hits * 0.12, orig_idx, term))
+        elif L >= 4 and (best_idf_ratio >= 0.68 and best_syl_ratio >= 0.50):
+            scored.append((1.3 + best_idf_ratio * 1.0 + best_char_hits * 0.10, orig_idx, term))
 
     scored.sort(key=lambda item: (-item[0], item[1]))
     return [term for _, _, term in scored[:max_terms]]
@@ -809,34 +984,25 @@ def proofread_with_ollama(
     if not segments:
         return []
 
-    # Pre-split long Whisper paragraphs into short sentence chunks using word_timestamps
-    unit_segments = split_segments_by_max_chars(
+    # Pre-split overly long Whisper paragraphs, then merge tiny broken fragments into whole clauses
+    raw_units = split_segments_by_max_chars(
         segments,
-        max_chars=max(max_chars_per_line + 8, 22),
+        max_chars=max(max_chars_per_line + 6, 20),
+    )
+    unit_segments = _merge_short_fragments(
+        raw_units,
+        max_chars=max(max_chars_per_line + 4, 19),
     )
     if not unit_segments:
         return []
 
     url = f"{(base_url or get_ollama_base_url()).rstrip('/')}/api/chat"
     all_terms = [t.strip() for t in (glossary_terms if glossary_terms is not None else load_local_glossary()) if t.strip()]
-    full_draft_text = "\n".join(s.text for s in unit_segments)
-    active_terms = filter_glossary_by_phonetics(all_terms, full_draft_text, max_terms=50)
-    terms_str = "、".join(active_terms) if active_terms else "（無特別指定）"
 
     stutter_rule = (
-        "2. 口吃修正（最小幅度）：僅刪除非實質語意的語氣贅詞與卡詞重複（如「那個、呃、就是就是」），**禁止刪減講者完整說出的主詞、受詞、連接詞或口語解釋**。"
+        "2. 口語淨化：一律移除不適合書面字幕的句尾／句中語助詞（啊、嘛、呢、喔、啦、欸、耶），並刪除無實質語意的口吃卡詞（那個、呃、就是就是），但**保留講者完整說出的主詞、動詞、受詞與動作細節**。"
         if remove_stutter
-        else "2. 保留講者原本的口語習慣與語助詞，僅修正同音錯別字。"
-    )
-
-    system_prompt = (
-        "你是台灣繁體中文影片「字幕校對員」（非文章編輯，禁止改寫潤飾）。\n"
-        "字幕必須忠實貼合講者實際說出的字句與語氣，請嚴格遵守以下規則：\n"
-        f"1. 繁體中文與專有名詞修正：僅修正明顯的同音錯別字與專業術語，參考辭庫：{terms_str}\n"
-        f"{stutter_rule}\n"
-        "3. 嚴禁「信雅達」中譯中、嚴禁濃縮成摘要或重組句型（例如「這時候我們會用手扶住它，因為要給它支撐」應保持原口語句型，不可壓縮成「用手扶住給支撐」）。\n"
-        "4. 嚴格維持一對一對應：輸入有幾條，輸出 items 就必須有幾條，且 index 編號完全一致（僅當整條全是無意義停頓贅詞時才可輸出空字串）。\n"
-        f"5. 維持自然口語斷句（單條參考上限約 {max_chars_per_line} 字，以忠實還原原話為最優先）。"
+        else "2. 語助詞清理：一律移除句尾／句中語助詞（啊、嘛、呢、喔、啦、欸、耶），其餘保持原口語結構並修正錯別字與專業術語。"
     )
 
     response_schema = {
@@ -857,6 +1023,12 @@ def proofread_with_ollama(
         "required": ["items"],
     }
 
+    dynamic_ctx = select_dynamic_num_ctx(estimated_tokens=1200)
+    # Full-video IDF core terms allow a clear mention later in the video (e.g. Batch 3) to rescue
+    # a heavily garbled mention earlier (e.g. Batch 1), while keeping the list crisp & low-noise.
+    full_draft_text = "\n".join(s.text for s in unit_segments)
+    global_core_terms = filter_glossary_by_phonetics(all_terms, full_draft_text, max_terms=18)
+
     corrected_all: list[TranscriptSegment] = []
     total_batches = (len(unit_segments) + batch_size - 1) // batch_size
 
@@ -868,13 +1040,28 @@ def proofread_with_ollama(
                 f"Ollama ({model}) 校對第 {batch_idx + 1}/{total_batches} 批字幕...",
             )
 
+        # Union of clean full-video IDF core terms + current batch's local phonetic hits (<= 24 terms)
+        batch_text = "\n".join(s.text for s in batch)
+        local_terms = filter_glossary_by_phonetics(all_terms, batch_text, max_terms=8)
+        merged_terms = list(dict.fromkeys(local_terms + global_core_terms))[:24]
+        terms_str = "、".join(merged_terms) if merged_terms else "（無特別指定）"
+
+        system_prompt = (
+            "你是台灣繁體中文教學影片的「專業字幕校對員」。請嚴格遵守以下規則：\n"
+            f"1. 專業術語修正（最高優先）：請仔細對照下方【本段參考專有名詞】，只要字幕中出現「同音錯字」或「發音相近、在教學語境下明顯不通順的殘缺詞」，請果斷修正為正確專有名詞，字形必須與辭庫完全一致，嚴禁輸出任何簡體字。本段參考專有名詞：{terms_str}\n"
+            f"{stutter_rule}\n"
+            "3. 保持完整口語句意：禁止「信雅達」式書面改寫或過度濃縮成電報短句（例：「這時候會用手抵住它，因為要給它阻力」應保留完整語意，不可壓成「用手抵住給阻力」）。\n"
+            f"4. 完整句合併與對齊：輸入有幾條就輸出幾條且 index 完全一致；若相鄰兩條（如 index k 與 k+1）明顯是同一句話被硬切開的半句碎片，且合併後在約 {max_chars_per_line + 2} 字以內，請把完整句子放進前一條，並將後一條的 text 設為空字串 \"\"（系統會自動合併時間軸）。\n"
+            f"5. 每條字幕盡量維持完整通順的短句（參考上限 {max_chars_per_line} 字，禁止留下 2～3 字殘碎尾巴）。"
+        )
+
         payload_items = [{"index": s.index, "text": s.text} for s in batch]
         body = {
             "model": model,
             "stream": False,
             "think": False,
             "format": response_schema,
-            "options": {"temperature": 0.1, "num_ctx": 8192},
+            "options": {"temperature": 0.0, "num_ctx": dynamic_ctx},
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {
@@ -901,8 +1088,11 @@ def proofread_with_ollama(
                     by_idx[int(item["index"])] = _clean_text(str(item.get("text", "")))
 
             for orig in batch:
-                new_text = by_idx.get(orig.index, orig.text)
+                new_text = _strip_modal_particles(by_idx.get(orig.index, orig.text))
                 if not new_text:
+                    # If Ollama merged this fragment into the previous line (and gap is small), extend prev.end
+                    if corrected_all and (orig.start - corrected_all[-1].end) <= 0.8:
+                        corrected_all[-1].end = max(corrected_all[-1].end, orig.end)
                     continue
                 corrected_all.append(
                     TranscriptSegment(
