@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import importlib.util
 import json
 import math
 import os
@@ -964,12 +965,88 @@ def transcribe_media(
     )
 
 
+def is_sensevoice_available() -> bool:
+    """Fast non-importing check for optional SenseVoiceSmall dual-ear assist packages."""
+    return (
+        importlib.util.find_spec("funasr") is not None
+        and importlib.util.find_spec("opencc") is not None
+    )
+
+
+def _run_sensevoice_reference_for_batches(
+    audio_path: Path,
+    batches: list[list[TranscriptSegment]],
+    device: str = "cuda",
+    progress_callback: Optional[ProgressCallback] = None,
+) -> list[str]:
+    """Generate time-aligned Chinese reference transcripts per batch via SenseVoiceSmall (HF-only, offline-safe).
+
+    Loads FunAudioLLM/SenseVoiceSmall strictly from Hugging Face (`hub="hf", disable_update=True`),
+    runs ~0.1s per batch on GPU, and immediately releases VRAM before Ollama loads its LLM.
+    """
+    if not batches or not audio_path.is_file() or not is_sensevoice_available():
+        return [""] * len(batches)
+
+    sv_model = None
+    try:
+        import torch
+        from funasr import AutoModel
+        from funasr.utils.postprocess_utils import rich_transcription_postprocess
+        from opencc import OpenCC
+
+        if progress_callback:
+            progress_callback(0.03, "SenseVoice 雙耳輔助：載入中文參考聲學模型（Hugging Face）...")
+
+        dev = "cuda:0" if (device == "cuda" and torch.cuda.is_available()) else "cpu"
+        sv_model = AutoModel(
+            model="FunAudioLLM/SenseVoiceSmall",
+            hub="hf",
+            disable_update=True,
+            device=dev,
+        )
+        cc_s2tw = OpenCC("s2tw")
+        audio = _load_audio_float32_16k(audio_path, normalize=True)
+
+        refs: list[str] = []
+        for idx, batch in enumerate(batches):
+            if progress_callback:
+                progress_callback(
+                    0.05 + (idx / max(len(batches), 1)) * 0.10,
+                    f"SenseVoice 雙耳輔助：聽寫第 {idx + 1}/{len(batches)} 段參考中文...",
+                )
+            s_idx = max(0, int((batch[0].start - 0.25) * 16000))
+            e_idx = min(len(audio), int((batch[-1].end + 0.35) * 16000))
+            chunk = audio[s_idx:e_idx]
+            if chunk.size < 1600:
+                refs.append("")
+                continue
+            res = sv_model.generate(input=chunk, language="zh", use_itn=True)
+            raw = rich_transcription_postprocess(res[0].get("text", "")) if res else ""
+            refs.append(cc_s2tw.convert(raw).strip())
+        return refs
+    except Exception:
+        return [""] * len(batches)
+    finally:
+        if sv_model is not None:
+            del sv_model
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+
 def proofread_with_ollama(
     segments: list[TranscriptSegment],
     model: str,
     glossary_terms: Optional[list[str]] = None,
     max_chars_per_line: int = 15,
     remove_stutter: bool = True,
+    audio_path: Optional[str | Path] = None,
+    use_dual_ear: Optional[bool] = None,
     base_url: Optional[str] = None,
     batch_size: int = 10,
     timeout_sec: int = 180,
@@ -1023,39 +1100,91 @@ def proofread_with_ollama(
         "required": ["items"],
     }
 
-    dynamic_ctx = select_dynamic_num_ctx(estimated_tokens=1200)
-    # Full-video IDF core terms allow a clear mention later in the video (e.g. Batch 3) to rescue
-    # a heavily garbled mention earlier (e.g. Batch 1), while keeping the list crisp & low-noise.
+    dynamic_ctx = select_dynamic_num_ctx(estimated_tokens=1500)
+    batches = [
+        unit_segments[i : i + batch_size]
+        for i in range(0, len(unit_segments), batch_size)
+    ]
+    total_batches = len(batches)
+
+    # Optional SenseVoiceSmall dual-ear assist: enabled by default when installed & audio_path exists
+    resolved_audio: Optional[Path] = None
+    if audio_path:
+        cand_a = clean_user_path(str(audio_path))
+        if cand_a.is_file():
+            resolved_audio = cand_a
+    dual_ear_active = (
+        (use_dual_ear if use_dual_ear is not None else is_sensevoice_available())
+        and is_sensevoice_available()
+        and resolved_audio is not None
+    )
+    sv_refs = (
+        _run_sensevoice_reference_for_batches(
+            resolved_audio,  # type: ignore[arg-type]
+            batches,
+            progress_callback=progress_callback,
+        )
+        if dual_ear_active
+        else [""] * total_batches
+    )
+    has_any_sv = any(bool(r.strip()) for r in sv_refs)
+
+    # Full-video IDF core terms scan BOTH Whisper draft & SenseVoice reference when available
     full_draft_text = "\n".join(s.text for s in unit_segments)
+    if has_any_sv:
+        full_draft_text = full_draft_text + "\n" + "\n".join(sv_refs)
     global_core_terms = filter_glossary_by_phonetics(all_terms, full_draft_text, max_terms=18)
 
     corrected_all: list[TranscriptSegment] = []
-    total_batches = (len(unit_segments) + batch_size - 1) // batch_size
 
-    for batch_idx in range(total_batches):
-        batch = unit_segments[batch_idx * batch_size : (batch_idx + 1) * batch_size]
+    for batch_idx, batch in enumerate(batches):
+        sv_ref = sv_refs[batch_idx] if batch_idx < len(sv_refs) else ""
         if progress_callback:
+            base_r = 0.16 if has_any_sv else 0.0
+            span_r = 1.0 - base_r
+            mode_tag = "雙耳交叉校對" if sv_ref else "校對"
             progress_callback(
-                batch_idx / total_batches,
-                f"Ollama ({model}) 校對第 {batch_idx + 1}/{total_batches} 批字幕...",
+                base_r + (batch_idx / total_batches) * span_r,
+                f"Ollama ({model}) {mode_tag}第 {batch_idx + 1}/{total_batches} 批字幕...",
             )
 
         # Union of clean full-video IDF core terms + current batch's local phonetic hits (<= 24 terms)
-        batch_text = "\n".join(s.text for s in batch)
+        batch_text = "\n".join(s.text for s in batch) + (f"\n{sv_ref}" if sv_ref else "")
         local_terms = filter_glossary_by_phonetics(all_terms, batch_text, max_terms=8)
         merged_terms = list(dict.fromkeys(local_terms + global_core_terms))[:24]
         terms_str = "、".join(merged_terms) if merged_terms else "（無特別指定）"
 
-        system_prompt = (
-            "你是台灣繁體中文教學影片的「專業字幕校對員」。請嚴格遵守以下規則：\n"
-            f"1. 專業術語修正（最高優先）：請仔細對照下方【本段參考專有名詞】，只要字幕中出現「同音錯字」或「發音相近、在教學語境下明顯不通順的殘缺詞」，請果斷修正為正確專有名詞，字形必須與辭庫完全一致，嚴禁輸出任何簡體字。本段參考專有名詞：{terms_str}\n"
-            f"{stutter_rule}\n"
-            "3. 保持完整口語句意：禁止「信雅達」式書面改寫或過度濃縮成電報短句（例：「這時候會用手抵住它，因為要給它阻力」應保留完整語意，不可壓成「用手抵住給阻力」）。\n"
-            f"4. 完整句合併與對齊：輸入有幾條就輸出幾條且 index 完全一致；若相鄰兩條（如 index k 與 k+1）明顯是同一句話被硬切開的半句碎片，且合併後在約 {max_chars_per_line + 2} 字以內，請把完整句子放進前一條，並將後一條的 text 設為空字串 \"\"（系統會自動合併時間軸）。\n"
-            f"5. 每條字幕盡量維持完整通順的短句（參考上限 {max_chars_per_line} 字，禁止留下 2～3 字殘碎尾巴）。"
-        )
+        if sv_ref:
+            system_prompt = (
+                "你是台灣繁體中文教學影片的「專業字幕校對員」。你會同時收到兩套語音辨識結果：\n"
+                "• 【Whisper 字幕】（主軸）：時間軸精準、台灣口語自然，但偶爾把專有名詞或動詞聽成不合語意的字。\n"
+                "• 【中文輔助聽寫】（參照）：中文專有名詞與發音辨識較強，但偶爾有口語誤字。\n"
+                "請以 Whisper 的句子結構與台灣用語為主，交叉比對【中文輔助聽寫】與【本段參考專有名詞】進行精準校對：\n"
+                f"1. 專有名詞與聽錯詞修正（最高優先）：若 Whisper 某詞不通順或誤認，請結合中文輔助聽寫與辭庫果斷修正，命中辭庫時字形須與辭庫完全一致，嚴禁任何簡體字。本段參考專有名詞：{terms_str}\n"
+                f"{stutter_rule}\n"
+                "3. 保持完整口語句意：禁止「信雅達」式書面改寫或過度濃縮成電報短句（例：「這時候會用手抵住它，因為要給它阻力」應保留完整語意，不可壓成「用手抵住給阻力」）。\n"
+                f"4. 完整句合併與對齊：輸入有幾條就輸出幾條且 index 完全一致；若相鄰兩條明顯是同一短句被硬切開，且合併後在約 {max_chars_per_line + 2} 字以內，請把完整句子放進前一條，並將後一條設為空字串 \"\"。\n"
+                f"5. 每條字幕盡量維持完整通順的短句（參考上限 {max_chars_per_line} 字，禁止留下 2～3 字殘碎尾巴）。"
+            )
+            user_content = (
+                f"【中文輔助聽寫（同時間區段參照）】\n{sv_ref}\n\n"
+                "【待校對的 Whisper 字幕（請逐條校對並依 schema 輸出 JSON）】\n"
+                + json.dumps([{"index": s.index, "text": s.text} for s in batch], ensure_ascii=False)
+            )
+        else:
+            system_prompt = (
+                "你是台灣繁體中文教學影片的「專業字幕校對員」。請嚴格遵守以下規則：\n"
+                f"1. 專業術語修正（最高優先）：請仔細對照下方【本段參考專有名詞】，只要字幕中出現「同音錯字」或「發音相近、在教學語境下明顯不通順的殘缺詞」，請果斷修正為正確專有名詞，字形必須與辭庫完全一致，嚴禁輸出任何簡體字。本段參考專有名詞：{terms_str}\n"
+                f"{stutter_rule}\n"
+                "3. 保持完整口語句意：禁止「信雅達」式書面改寫或過度濃縮成電報短句（例：「這時候會用手抵住它，因為要給它阻力」應保留完整語意，不可壓成「用手抵住給阻力」）。\n"
+                f"4. 完整句合併與對齊：輸入有幾條就輸出幾條且 index 完全一致；若相鄰兩條（如 index k 與 k+1）明顯是同一句話被硬切開的半句碎片，且合併後在約 {max_chars_per_line + 2} 字以內，請把完整句子放進前一條，並將後一條的 text 設為空字串 \"\"（系統會自動合併時間軸）。\n"
+                f"5. 每條字幕盡量維持完整通順的短句（參考上限 {max_chars_per_line} 字，禁止留下 2～3 字殘碎尾巴）。"
+            )
+            user_content = (
+                "請逐條校對以下字幕並依 schema 輸出 JSON：\n"
+                + json.dumps([{"index": s.index, "text": s.text} for s in batch], ensure_ascii=False)
+            )
 
-        payload_items = [{"index": s.index, "text": s.text} for s in batch]
         body = {
             "model": model,
             "stream": False,
@@ -1064,11 +1193,7 @@ def proofread_with_ollama(
             "options": {"temperature": 0.0, "num_ctx": dynamic_ctx},
             "messages": [
                 {"role": "system", "content": system_prompt},
-                {
-                    "role": "user",
-                    "content": "請逐條校對以下字幕並依 schema 輸出 JSON：\n"
-                    + json.dumps(payload_items, ensure_ascii=False),
-                },
+                {"role": "user", "content": user_content},
             ],
         }
 

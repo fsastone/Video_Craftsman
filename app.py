@@ -30,6 +30,8 @@ from core.config import (
     check_ffmpeg_status,
     check_gemini_status,
     check_ollama_status,
+    check_sensevoice_status,
+    check_whisper_status,
     clean_user_path,
     ensure_workspace_dirs,
     list_video_files,
@@ -456,9 +458,11 @@ def _get_env_status(force_refresh: bool = False) -> dict[str, dict[str, object]]
     if force_refresh or "env_status" not in st.session_state:
         load_env(override=True)
         st.session_state["env_status"] = {
-            "gemini": check_gemini_status(),
             "ffmpeg": check_ffmpeg_status(),
+            "whisper": check_whisper_status(),
+            "sensevoice": check_sensevoice_status(),
             "ollama": check_ollama_status(),
+            "gemini": check_gemini_status(),
         }
     return st.session_state["env_status"]
 
@@ -472,6 +476,29 @@ def _cached_probe_duration(path_str: str, mtime: float) -> float:
         return 0.0
 
 
+def _render_sidebar_status_box(rows: list[tuple[str, str]], tone: str = "success") -> None:
+    """Render a pixel-aligned status box (avoids Streamlit's leading-emoji auto-icon misalignment)."""
+    palettes = {
+        "success": ("rgba(33, 195, 84, 0.14)", "#6ee7b7"),
+        "info": ("rgba(59, 130, 246, 0.14)", "#93c5fd"),
+        "warning": ("rgba(234, 179, 8, 0.16)", "#fde047"),
+        "error": ("rgba(239, 68, 68, 0.16)", "#fca5a5"),
+    }
+    bg, fg = palettes.get(tone, palettes["info"])
+    items_html = "".join(
+        f'<div style="display:flex;align-items:center;gap:8px;line-height:1.55;">'
+        f'<span style="font-size:14px;line-height:1;flex:0 0 18px;text-align:center;">{dot}</span>'
+        f'<span style="font-size:14px;color:{fg};">{label_html}</span>'
+        f"</div>"
+        for dot, label_html in rows
+    )
+    st.markdown(
+        f'<div style="background:{bg};border-radius:0.5rem;padding:10px 14px;margin-bottom:10px;">'
+        f"{items_html}</div>",
+        unsafe_allow_html=True,
+    )
+
+
 def _render_sidebar() -> dict[str, dict[str, object]]:
     with st.sidebar:
         st.title("🎬 Video_Craftsman")
@@ -483,26 +510,35 @@ def _render_sidebar() -> dict[str, dict[str, object]]:
         status = _get_env_status(force_refresh=refresh)
 
         ff = status["ffmpeg"]
-        if ff["ready"]:
-            st.success("🟢 **FFmpeg**")
-        else:
-            st.error("🔴 **FFmpeg**")
+        _render_sidebar_status_box(
+            [("🟢", "<strong>FFmpeg</strong>")] if ff["ready"] else [("🔴", "<strong>FFmpeg</strong>")],
+            tone="success" if ff["ready"] else "error",
+        )
 
-        gem = status["gemini"]
-        if gem["ready"]:
-            st.success("🟢 **Gemini API**")
-        else:
-            st.warning("🟡 **Gemini API**（未設定）")
+        wh = status.get("whisper", {"ready": True, "message": "faster-whisper"})
+        _render_sidebar_status_box(
+            [("🟢", "<strong>Whisper</strong>")] if wh.get("ready") else [("🔴", "<strong>Whisper</strong>")],
+            tone="success" if wh.get("ready") else "error",
+        )
 
         oll = status["ollama"]
-        if oll["ready"]:
-            st.success("🟢 **Ollama**")
-        else:
-            st.info("⚪ **Ollama**（未連線）")
+        sv = status.get("sensevoice", {"ready": False, "message": "未安裝"})
+        oll_rows: list[tuple[str, str]] = [
+            ("🟢", "<strong>Ollama</strong>") if oll["ready"] else ("⚪", "<strong>Ollama</strong>（未連線）")
+        ]
+        if sv.get("ready"):
+            oll_rows.append(("🟢", "<strong>SenseVoice</strong>"))
+        _render_sidebar_status_box(oll_rows, tone="success" if oll["ready"] else "info")
+
+        gem = status["gemini"]
+        _render_sidebar_status_box(
+            [("🟢", "<strong>Gemini API</strong>")] if gem["ready"] else [("🟡", "<strong>Gemini API</strong>（未設定）")],
+            tone="success" if gem["ready"] else "warning",
+        )
 
         with st.expander("環境詳情", expanded=False):
             st.caption(f"FFmpeg：{ff.get('version') or '未偵測'}")
-            st.caption(f"Gemini：{gem.get('message')}")
+            st.caption(f"Whisper：{wh.get('message')}")
             oll_models = list(oll.get("models", []))
             if oll_models:
                 shown = ", ".join(oll_models[:5])
@@ -510,6 +546,8 @@ def _render_sidebar() -> dict[str, dict[str, object]]:
                 st.caption(f"Ollama 模型：{shown}{suffix}")
             else:
                 st.caption(f"Ollama：{oll.get('message')}")
+            st.caption(f"SenseVoice：{sv.get('message')}")
+            st.caption(f"Gemini：{gem.get('message')}")
 
         st.divider()
         ws_escaped = html.escape(str(WORKSPACE_DIR), quote=True)
@@ -1548,7 +1586,19 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
         )
 
     st.divider()
-    st.subheader("4. 本地模型字幕校對與執行")
+    sv_ready = bool(env_status.get("sensevoice", {}).get("ready", False))
+    use_dual_ear = sv_ready
+    sv_badge = "🎧 SenseVoice 雙耳輔助已啟用" if sv_ready else "⚪ SenseVoice 雙耳輔助未啟用"
+    st.markdown(
+        f"""
+        <div style="display:flex;justify-content:space-between;align-items:baseline;
+                    flex-wrap:wrap;gap:8px;margin:0 0 0.5rem 0;">
+          <div class="vc-info-hdr" style="margin:0;">4. 本地模型字幕校對與執行</div>
+          <div style="font-size:0.84rem;opacity:0.78;white-space:nowrap;">{sv_badge}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
     oll_status = env_status["ollama"]
     oll_ready = bool(oll_status["ready"])
@@ -1697,6 +1747,8 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
                             glossary_terms=glossary_terms,
                             max_chars_per_line=max_chars,
                             remove_stutter=remove_stutter,
+                            audio_path=result.audio_path,
+                            use_dual_ear=use_dual_ear,
                             progress_callback=_b_oll_cb,
                         )
                     exported = export_transcript_outputs(
@@ -1772,6 +1824,8 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
                             glossary_terms=glossary_terms,
                             max_chars_per_line=max_chars,
                             remove_stutter=remove_stutter,
+                            audio_path=tr_obj.audio_path,
+                            use_dual_ear=use_dual_ear,
                             progress_callback=_bpo_cb,
                         )
                         exported = export_transcript_outputs(
@@ -1882,6 +1936,8 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
                 glossary_terms=glossary_terms,
                 max_chars_per_line=max_chars,
                 remove_stutter=remove_stutter,
+                audio_path=persisted_tr.audio_path,
+                use_dual_ear=use_dual_ear,
                 progress_callback=_po_cb,
             )
             progress_bar.progress(0.98)
@@ -1953,6 +2009,8 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
                     glossary_terms=glossary_terms,
                     max_chars_per_line=max_chars,
                     remove_stutter=remove_stutter,
+                    audio_path=result.audio_path,
+                    use_dual_ear=use_dual_ear,
                     progress_callback=_oll_progress,
                 )
 

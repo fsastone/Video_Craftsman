@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import importlib.metadata
+import importlib.util
 import os
 import shutil
 import subprocess
@@ -311,6 +313,34 @@ def check_ollama_status(
             "models": [],
             "message": "未連線（Phase 2 校對功能選用）",
         }
+
+
+def check_whisper_status() -> dict[str, object]:
+    """Check whether faster-whisper is installed and report its version concisely."""
+    ready = importlib.util.find_spec("faster_whisper") is not None
+    ver = ""
+    if ready:
+        try:
+            ver = importlib.metadata.version("faster-whisper")
+        except Exception:
+            ver = "已安裝"
+    return {
+        "ready": ready,
+        "version": ver,
+        "message": f"faster-whisper {ver}".strip() if ready else "未安裝",
+    }
+
+
+def check_sensevoice_status() -> dict[str, object]:
+    """Check whether optional SenseVoiceSmall dual-ear dependencies (funasr + opencc) are installed."""
+    has_funasr = importlib.util.find_spec("funasr") is not None
+    has_opencc = importlib.util.find_spec("opencc") is not None
+    ready = has_funasr and has_opencc
+    return {
+        "ready": ready,
+        "installed": ready,
+        "message": "SenseVoiceSmall" if ready else "未安裝",
+    }
 
 
 # Load .env and ensure workspace directories on module import

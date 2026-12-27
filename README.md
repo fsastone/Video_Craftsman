@@ -28,8 +28,8 @@
 ### 2. 📝 Whisper 轉錄器（`core/whisper_engine.py`）
 * **地端 CUDA 高速轉錄**：採用 `faster-whisper`（預設 `large-v3-turbo`），強制開啟 `word_timestamps=True` 字詞級毫秒時間戳、Silero VAD 靜音過濾。
 * **抗幻覺與低音量補強**：預設關閉跨段上文污染（`condition_on_previous_text=False`）、啟用重複懲罰與無削波自動音量正規化，穩定處理低音量或反覆口令段落。
-* **本機私密辭庫**：專有名詞辭庫獨立存於本機 `workspace/glossary.json`（不進 Git），支援 UI 即時編輯儲存。
-* **本地模型字幕校對（Ollama）**：自動偵測本機已安裝模型（如 `gemma4`、`qwen` 等），以嚴格 JSON Schema 進行一對一錯字修正、口吃清理與語意完整斷句，並支援「僅對既有轉錄執行校對」免重跑 Whisper。
+* **本機分類辭庫與智慧檢索**：專有名詞辭庫獨立存於本機 `workspace/glossary.json`（不進 Git），支援多領域分類、Enter 快速匯入／自動去重與 IDF 拼音模糊檢索。
+* **本地模型字幕校對（Ollama）＋ 選配雙耳交叉輔助**：自動依可用顯存動態調整 `num_ctx` 避免溢出，預設去除句尾語助詞與合併破碎短句；若額外安裝 `SenseVoiceSmall`（選配），校對時將自動啟用「雙耳交叉輔助」（Whisper 毫秒時間軸＋SenseVoice 中文聲學參照 → 本地模型裁決），顯著拉升專有名詞精準度。
 
 ### 3. 🤖 Gemini 剪輯助手（`core/gemini_analyzer.py`）
 * **多模態聯合分析**：透過 Gemini File API 分析低碼率 Proxy，自動配對原片絕對路徑與模組 2 精簡時間戳逐字稿。
@@ -39,8 +39,9 @@
   * 單檔支援 **A/B 雙組共用上傳對照**；多檔批次支援分析完自動匯出 Premiere Pro XML。
 * **Pydantic Structured Output**：嚴格約束輸出三類剪輯標記（🟢 保留重點／🔴 口吃可刪／🟡 待確認）。
 
-### 4. ⚖️ A/B 比對與匯出（`core/xml_exporter.py`）
+### 4. ⚖️ A/B 分析與風格萃取（`core/style_distiller.py`、`core/xml_exporter.py`）
 * **等高並列比對**：左右對照不同模型／模式的摘要、各類片段統計、耗時、Token 與費用，表格水平對齊清晰易讀。
+* **個人剪輯風格萃取器（原片 vs. 成片）**：支援階段 A（單組對照反推剪輯規則）與階段 B（多組樣本整合蒸餾），產出的結構化自然語言規則自動同步至「Gemini 剪輯助手」。
 * **Adobe Premiere Pro XML 匯出（`xmeml v4`）**：
   * 預設保留 **100% 原始高畫質完整影片**與連結音軌，依精準幀率寫入綠／紅／黃彩色區間 Marker。
   * 可勾選「附帶綠色保留片段粗剪軌」，同步生成第二條粗剪 Sequence 供快速審片。
@@ -89,6 +90,12 @@ python -m venv .venv
 > 若本機有 NVIDIA GPU 但未安裝系統級 CUDA Toolkit 12，可於虛擬環境補裝執行期 DLL：
 > ```powershell
 > .\.venv\Scripts\python.exe -m pip install "nvidia-cublas-cu12==12.9.2.10" "nvidia-cudnn-cu12>=9.0,<10"
+> ```
+>
+> *（選配）* 若希望啟用 **SenseVoiceSmall 雙耳交叉輔助** 以大幅提升中文專業術語轉錄精準度，可額外安裝以下套件（未安裝時系統預設僅使用 Whisper，完全不影響正常運作；模型強制由 Hugging Face 下載並關閉自動更新）：
+> ```powershell
+> .\.venv\Scripts\python.exe -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu128
+> .\.venv\Scripts\python.exe -m pip install funasr opencc-python-reimplemented huggingface_hub
 > ```
 
 ### 3. 設定環境變數（使用 Gemini API 時）

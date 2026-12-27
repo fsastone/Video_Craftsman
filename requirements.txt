@@ -8,4 +8,8 @@ requests>=2.32.0
 
 # Windows CUDA 12 runtime DLLs for faster-whisper / ctranslate2 (optional if CUDA Toolkit 12 is already installed):
 # pip install "nvidia-cublas-cu12==12.9.2.10" "nvidia-cudnn-cu12>=9.0,<10"
+#
+# Optional: SenseVoiceSmall Dual-Ear Assist (loads strictly from Hugging Face, offline-capable):
+# pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu128
+# pip install funasr opencc-python-reimplemented huggingface_hub
 
