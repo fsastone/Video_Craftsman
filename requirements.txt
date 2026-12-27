@@ -3,6 +3,7 @@ google-genai>=1.0.0
 python-dotenv>=1.0.0
 pydantic>=2.7.0
 faster-whisper>=1.0.3
+pypinyin>=0.53.0
 requests>=2.32.0
 
 # Windows CUDA 12 runtime DLLs for faster-whisper / ctranslate2 (optional if CUDA Toolkit 12 is already installed):

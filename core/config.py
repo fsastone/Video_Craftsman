@@ -20,6 +20,8 @@ PROXIES_DIR = WORKSPACE_DIR / "proxies"
 AUDIO_DIR = WORKSPACE_DIR / "audio"
 OUTPUTS_DIR = WORKSPACE_DIR / "outputs"
 GLOSSARY_FILE = WORKSPACE_DIR / "glossary.json"
+STYLE_PROFILES_FILE = WORKSPACE_DIR / "style_profiles.json"
+DEFAULT_GLOSSARY_CATEGORY = "預設辭庫"
 
 VIDEO_EXTENSIONS: tuple[str, ...] = (
     ".mp4",
@@ -36,35 +38,82 @@ VIDEO_EXTENSIONS: tuple[str, ...] = (
 DEFAULT_GLOSSARY_TERMS: list[str] = []
 
 
-def load_local_glossary() -> list[str]:
-    """Load private domain glossary terms from gitignored workspace/glossary.json."""
+def load_glossary_store() -> dict[str, object]:
+    """Load categorized glossary from gitignored workspace/glossary.json (auto-migrates legacy format)."""
     if not GLOSSARY_FILE.is_file():
-        return list(DEFAULT_GLOSSARY_TERMS)
+        return {"active_category": DEFAULT_GLOSSARY_CATEGORY, "categories": {DEFAULT_GLOSSARY_CATEGORY: []}}
     try:
         import json
 
         data = json.loads(GLOSSARY_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("categories"), dict):
+            cleaned_cats: dict[str, list[str]] = {}
+            for cat, raw_terms in data["categories"].items():
+                cat_name = str(cat).strip()
+                if not cat_name:
+                    continue
+                if isinstance(raw_terms, list):
+                    cleaned_cats[cat_name] = list(
+                        dict.fromkeys(str(t).strip() for t in raw_terms if str(t).strip())
+                    )
+            if not cleaned_cats:
+                cleaned_cats = {DEFAULT_GLOSSARY_CATEGORY: []}
+            active = str(data.get("active_category", "")).strip()
+            if active not in cleaned_cats:
+                active = next(iter(cleaned_cats))
+            return {"active_category": active, "categories": cleaned_cats}
+
+        # Legacy flat format: {"terms": [...]} or [...]
+        legacy_terms: list[str] = []
         if isinstance(data, dict) and isinstance(data.get("terms"), list):
-            return [str(t).strip() for t in data["terms"] if str(t).strip()]
-        if isinstance(data, list):
-            return [str(t).strip() for t in data if str(t).strip()]
+            legacy_terms = list(dict.fromkeys(str(t).strip() for t in data["terms"] if str(t).strip()))
+        elif isinstance(data, list):
+            legacy_terms = list(dict.fromkeys(str(t).strip() for t in data if str(t).strip()))
+        return {
+            "active_category": DEFAULT_GLOSSARY_CATEGORY,
+            "categories": {DEFAULT_GLOSSARY_CATEGORY: legacy_terms},
+        }
     except Exception:
-        pass
-    return list(DEFAULT_GLOSSARY_TERMS)
+        return {"active_category": DEFAULT_GLOSSARY_CATEGORY, "categories": {DEFAULT_GLOSSARY_CATEGORY: []}}
 
 
-def save_local_glossary(terms: list[str]) -> Path:
-    """Persist private domain glossary terms into gitignored workspace/glossary.json."""
+def save_glossary_store(active_category: str, categories: dict[str, list[str]]) -> Path:
+    """Persist categorized glossary store into gitignored workspace/glossary.json."""
     import json
 
     ensure_workspace_dirs()
-    cleaned = list(dict.fromkeys(t.strip() for t in terms if t.strip()))
-    payload = {"terms": cleaned}
+    cleaned_cats: dict[str, list[str]] = {}
+    for cat, raw_terms in categories.items():
+        cat_name = str(cat).strip()
+        if not cat_name:
+            continue
+        cleaned_cats[cat_name] = list(dict.fromkeys(str(t).strip() for t in raw_terms if str(t).strip()))
+    if not cleaned_cats:
+        cleaned_cats = {DEFAULT_GLOSSARY_CATEGORY: []}
+    active = active_category.strip() if active_category.strip() in cleaned_cats else next(iter(cleaned_cats))
+    payload = {"active_category": active, "categories": cleaned_cats}
     GLOSSARY_FILE.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
     return GLOSSARY_FILE
+
+
+def load_local_glossary(category: Optional[str] = None) -> list[str]:
+    """Load terms for the specified (or currently active) glossary category."""
+    store = load_glossary_store()
+    cats: dict[str, list[str]] = store["categories"]  # type: ignore[assignment]
+    target = category if (category and category in cats) else str(store["active_category"])
+    return list(cats.get(target, []))
+
+
+def save_local_glossary(terms: list[str], category: Optional[str] = None) -> Path:
+    """Save terms into the specified (or currently active) glossary category."""
+    store = load_glossary_store()
+    cats: dict[str, list[str]] = dict(store["categories"])  # type: ignore[arg-type]
+    target = (category or str(store["active_category"])).strip() or DEFAULT_GLOSSARY_CATEGORY
+    cats[target] = list(dict.fromkeys(t.strip() for t in terms if t.strip()))
+    return save_glossary_store(target, cats)
 
 DEFAULT_PROXY_RESOLUTION = "480p"
 DEFAULT_PROXY_BITRATE_MBPS = 1.0

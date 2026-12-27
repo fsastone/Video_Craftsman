@@ -369,15 +369,209 @@ def srt_to_compact_text(srt_text: str) -> str:
     return "\n".join(lines) + ("\n" if lines else "")
 
 
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def select_whisper_prompt_terms(
+    glossary_terms: Optional[list[str]],
+    max_chars: int = 115,
+) -> list[str]:
+    """Select concise high-coverage representative terms fitting Whisper's 224-token prompt limit.
+
+    Whisper's initial_prompt is hard-capped at 224 tokens (~115–135 Traditional Chinese chars plus
+    prefix). When a glossary is large (e.g. 500–3,000 terms), greedy rare-character set cover
+    automatically picks ~30–40 compact terms maximizing distinct specialized CJK characters.
+    """
+    terms = list(dict.fromkeys(t.strip() for t in (glossary_terms or []) if t.strip()))
+    if not terms:
+        return []
+    if len("、".join(terms)) <= max_chars:
+        return terms
+
+    # Count character frequency across the whole glossary: lower-frequency chars are rarer & harder for STT
+    char_freq: dict[str, int] = {}
+    term_cjk: dict[str, set[str]] = {}
+    for t in terms:
+        chars = set(_CJK_RE.findall(t))
+        term_cjk[t] = chars
+        for ch in chars:
+            char_freq[ch] = char_freq.get(ch, 0) + 1
+
+    covered: set[str] = set()
+    selected: list[str] = []
+    used_chars = 0
+    remaining = list(terms)
+
+    while remaining:
+        best_term: Optional[str] = None
+        best_score = 0.0
+        for t in remaining:
+            add_len = len(t) + (1 if selected else 0)
+            if used_chars + add_len > max_chars:
+                continue
+            new_chars = term_cjk[t] - covered
+            if not new_chars:
+                continue
+            rarity_gain = sum(1.0 / (1.0 + char_freq[c] * 0.25) for c in new_chars)
+            # Favor compact 2-4 char terms so more distinct rare characters fit in 115 chars
+            score = rarity_gain / (max(len(t), 1) ** 0.72)
+            if score > best_score:
+                best_score = score
+                best_term = t
+
+        if best_term is None:
+            break
+        selected.append(best_term)
+        used_chars += len(best_term) + (1 if len(selected) > 1 else 0)
+        covered.update(term_cjk[best_term])
+        remaining.remove(best_term)
+
+    return selected
+
+
+def _normalize_taiwan_pinyin(syllable: str) -> str:
+    """Fold common Taiwan Mandarin STT phonetic confusions for fuzzy matching only."""
+    s = re.sub(r"[^a-z]", "", syllable.lower())
+    if not s:
+        return ""
+    # Retroflex <-> flat sibilants
+    if s.startswith(("zh", "ch", "sh")):
+        s = s[0] + s[2:]
+    # Common aspirated/unaspirated, n/l, f/h, and palatal confusions
+    if s.startswith("p"):
+        s = "b" + s[1:]
+    elif s.startswith("t"):
+        s = "d" + s[1:]
+    elif s.startswith("k"):
+        s = "g" + s[1:]
+    elif s.startswith("q"):
+        s = "j" + s[1:]
+    elif s.startswith("n"):
+        s = "l" + s[1:]
+    elif s.startswith("f"):
+        s = "h" + s[1:]
+    # Front/back nasal merger (an/ang, en/eng, in/ing)
+    if s.endswith(("ang", "eng", "ing")):
+        s = s[:-1]
+    return s
+
+
+def _cjk_to_norm_syllables(text: str) -> tuple[list[str], list[str]]:
+    """Extract CJK characters and their normalized Taiwan-fuzzy pinyin syllables."""
+    cjk_chars = _CJK_RE.findall(text)
+    if not cjk_chars:
+        return [], []
+    try:
+        from pypinyin import Style, lazy_pinyin
+
+        raw_syls = lazy_pinyin("".join(cjk_chars), style=Style.NORMAL, errors="ignore")
+    except Exception:
+        return cjk_chars, cjk_chars
+    norm = [_normalize_taiwan_pinyin(s) for s in raw_syls]
+    if len(norm) != len(cjk_chars):
+        norm = [_normalize_taiwan_pinyin(lazy_pinyin(ch, style=Style.NORMAL)[0]) for ch in cjk_chars]
+    return cjk_chars, norm
+
+
+def filter_glossary_by_phonetics(
+    glossary_terms: list[str],
+    transcript_text: str,
+    max_terms: int = 50,
+) -> list[str]:
+    """Dynamically retrieve the most phonetically relevant glossary terms for a transcript (<10ms).
+
+    Allows storing 800–3,000+ terms in one glossary while feeding only the top relevant ~20–50
+    candidates to Ollama, preventing VRAM bloat, slow prefill, and small-model attention dilution.
+    """
+    terms = list(dict.fromkeys(t.strip() for t in glossary_terms if t.strip()))
+    if len(terms) <= max_terms or not transcript_text.strip():
+        return terms
+
+    tr_chars, tr_syls = _cjk_to_norm_syllables(transcript_text)
+    if not tr_syls:
+        return terms[:max_terms]
+
+    tr_len = len(tr_syls)
+    syl_positions: dict[str, list[int]] = {}
+    bigrams: set[tuple[str, str]] = set()
+    for i, syl in enumerate(tr_syls):
+        syl_positions.setdefault(syl, []).append(i)
+        if i + 1 < tr_len:
+            bigrams.add((syl, tr_syls[i + 1]))
+
+    tr_joined = "".join(tr_chars)
+    scored: list[tuple[float, int, str]] = []
+
+    for orig_idx, term in enumerate(terms):
+        t_chars, t_syls = _cjk_to_norm_syllables(term)
+        L = len(t_syls)
+        if L == 0:
+            if term.lower() in transcript_text.lower():
+                scored.append((2.0, orig_idx, term))
+            continue
+
+        t_joined = "".join(t_chars)
+        if t_joined in tr_joined:
+            scored.append((2.4 + min(L, 5) * 0.05, orig_idx, term))
+            continue
+
+        if L == 1:
+            continue
+
+        if L == 2:
+            if (t_syls[0], t_syls[1]) in bigrams:
+                # Extra confidence if at least 1 exact CJK char aligns at a matching bigram
+                exact_bonus = 0.0
+                for pos in syl_positions.get(t_syls[0], ()):
+                    if pos + 1 < tr_len and tr_syls[pos + 1] == t_syls[1]:
+                        if tr_chars[pos] == t_chars[0] or tr_chars[pos + 1] == t_chars[1]:
+                            exact_bonus = 0.35
+                            break
+                scored.append((1.5 + exact_bonus, orig_idx, term))
+            continue
+
+        # L >= 3: check candidate anchor windows around the first two syllables
+        cand_starts: set[int] = set()
+        for offset in range(min(2, L)):
+            for pos in syl_positions.get(t_syls[offset], ()):
+                st = pos - offset
+                if 0 <= st <= tr_len - L:
+                    cand_starts.add(st)
+        # Also anchor from the last syllable in case the first char was misheard
+        for pos in syl_positions.get(t_syls[-1], ()):
+            st = pos - (L - 1)
+            if 0 <= st <= tr_len - L:
+                cand_starts.add(st)
+
+        best_ratio = 0.0
+        best_char_hits = 0
+        for st in cand_starts:
+            syl_hits = sum(1 for k in range(L) if tr_syls[st + k] == t_syls[k])
+            ratio = syl_hits / L
+            if ratio > best_ratio:
+                best_ratio = ratio
+                best_char_hits = sum(1 for k in range(L) if tr_chars[st + k] == t_chars[k])
+                if best_ratio >= 1.0 and best_char_hits >= 1:
+                    break
+
+        if (L == 3 and best_ratio >= 0.99) or (L == 3 and best_ratio >= 0.66 and best_char_hits >= 1):
+            scored.append((1.3 + best_ratio * 0.6 + best_char_hits * 0.15, orig_idx, term))
+        elif L >= 4 and best_ratio >= 0.72:
+            scored.append((1.2 + best_ratio * 0.8 + best_char_hits * 0.12, orig_idx, term))
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [term for _, _, term in scored[:max_terms]]
+
+
 def build_initial_prompt(
     glossary_terms: Optional[list[str]] = None,
     custom_prompt: str = "",
 ) -> str:
-    """Build Whisper initial_prompt combining Traditional Chinese guidance and local glossary terms."""
+    """Build Whisper initial_prompt safely within the 224-token hard limit."""
     parts: list[str] = ["以下是繁體中文教學影片的逐字稿。"]
-    terms = [t.strip() for t in (glossary_terms or []) if t.strip()]
-    if terms:
-        parts.append("常用專有名詞：" + "、".join(terms) + "。")
+    selected = select_whisper_prompt_terms(glossary_terms, max_chars=115)
+    if selected:
+        parts.append("常用專有名詞：" + "、".join(selected) + "。")
     if custom_prompt.strip():
         parts.append(custom_prompt.strip())
     return " ".join(parts)
@@ -624,8 +818,10 @@ def proofread_with_ollama(
         return []
 
     url = f"{(base_url or get_ollama_base_url()).rstrip('/')}/api/chat"
-    terms = [t.strip() for t in (glossary_terms if glossary_terms is not None else load_local_glossary()) if t.strip()]
-    terms_str = "、".join(terms) if terms else "（無特別指定）"
+    all_terms = [t.strip() for t in (glossary_terms if glossary_terms is not None else load_local_glossary()) if t.strip()]
+    full_draft_text = "\n".join(s.text for s in unit_segments)
+    active_terms = filter_glossary_by_phonetics(all_terms, full_draft_text, max_terms=50)
+    terms_str = "、".join(active_terms) if active_terms else "（無特別指定）"
 
     stutter_rule = (
         "2. 口吃修正（最小幅度）：僅刪除非實質語意的語氣贅詞與卡詞重複（如「那個、呃、就是就是」），**禁止刪減講者完整說出的主詞、受詞、連接詞或口語解釋**。"

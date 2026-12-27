@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from difflib import SequenceMatcher
 import html
 import os
 from pathlib import Path
@@ -33,7 +34,9 @@ from core.config import (
     ensure_workspace_dirs,
     list_video_files,
     load_env,
+    load_glossary_store,
     load_local_glossary,
+    save_glossary_store,
     save_local_glossary,
 )
 from core.ffmpeg_tools import (
@@ -47,10 +50,12 @@ from core.ffmpeg_tools import (
     probe_media,
 )
 from core.gemini_analyzer import (
+    DEFAULT_CRITERIA_TEMPLATES,
     DEFAULT_PROMPT_TEMPLATES,
     GEMINI_MODEL_OPTIONS,
     USD_TO_TWD,
     AnalysisRun,
+    EditingCriteria,
     GeminiAnalyzerError,
     analyze_video,
     estimate_analysis_cost,
@@ -58,6 +63,16 @@ from core.gemini_analyzer import (
     load_analysis_run,
     run_ab_analysis,
     save_analysis_run,
+)
+from core.style_distiller import (
+    StyleProfile,
+    StyleSampleRecord,
+    delete_style_profile,
+    delete_style_sample,
+    extract_style_from_pair,
+    load_style_store,
+    merge_style_samples,
+    upsert_style_profile,
 )
 from core.whisper_engine import (
     WHISPER_MODEL_OPTIONS,
@@ -724,11 +739,10 @@ def _render_tab1_ffmpeg(env_status: dict[str, dict[str, object]]) -> None:
         if not videos:
             st.info(f"`{batch_folder}` 內尚無影片檔案。")
         else:
-            select_all = st.checkbox(f"全選所有影片（共 {len(videos)} 支）", value=True, key="tab1_batch_all")
             selected_batch = st.multiselect(
-                "選擇要批次轉檔的影片：",
+                f"選擇要批次轉檔的影片（共 {len(videos)} 支，預設全選，可點 × 移除）：",
                 options=videos,
-                default=videos if select_all else [],
+                default=videos,
                 format_func=lambda p: f"{p.name} ({_format_size(p.stat().st_size)})",
                 key="tab1_batch_files",
             )
@@ -1160,7 +1174,143 @@ def _render_tab1_ffmpeg(env_status: dict[str, dict[str, object]]) -> None:
 
 def _parse_glossary_input(raw_text: str) -> list[str]:
     normalized = raw_text.replace("、", ",").replace("，", ",").replace("\n", ",")
-    return [t.strip() for t in normalized.split(",") if t.strip()]
+    return list(dict.fromkeys(t.strip() for t in normalized.split(",") if t.strip()))
+
+
+def _render_glossary_manager() -> list[str]:
+    """Render Scheme-1 categorized glossary manager: category switch, Enter quick-add, and tag chips."""
+    store = load_glossary_store()
+    categories: dict[str, list[str]] = dict(store["categories"])  # type: ignore[arg-type]
+    cat_names = list(categories.keys())
+    active_cat = str(store["active_category"])
+    if active_cat not in categories:
+        active_cat = cat_names[0]
+
+    # Header row: category selector + add/delete category popovers
+    c_cat, c_new, c_del = st.columns([3.4, 1.0, 0.6], vertical_alignment="bottom")
+    with c_cat:
+        chosen_cat = st.selectbox(
+            "辭庫分類（本地儲存）",
+            options=cat_names,
+            index=cat_names.index(active_cat),
+            key="tab2_glossary_cat_select",
+        )
+        if chosen_cat != active_cat:
+            save_glossary_store(chosen_cat, categories)
+            active_cat = chosen_cat
+            st.rerun()
+
+    with c_new:
+        with st.popover("➕ 新分類", use_container_width=True):
+            new_cat_name = st.text_input(
+                "分類名稱",
+                placeholder="例如：料理名詞",
+                key="tab2_new_cat_name",
+            )
+            if st.button("建立分類", type="primary", key="tab2_create_cat_btn", use_container_width=True):
+                cn = new_cat_name.strip()
+                if not cn:
+                    st.warning("請輸入分類名稱。")
+                elif cn in categories:
+                    st.warning("此分類已存在。")
+                else:
+                    categories[cn] = []
+                    save_glossary_store(cn, categories)
+                    st.toast(f"已建立辭庫分類「{cn}」", icon="📂")
+                    st.rerun()
+
+    with c_del:
+        with st.popover("🗑️", use_container_width=True, disabled=len(cat_names) <= 1):
+            st.caption(f"確定刪除分類「{active_cat}」及其全部詞彙？")
+            if st.button("確認刪除", type="primary", key="tab2_del_cat_btn", use_container_width=True):
+                categories.pop(active_cat, None)
+                next_cat = next(iter(categories))
+                save_glossary_store(next_cat, categories)
+                st.toast(f"已刪除分類「{active_cat}」", icon="🗑️")
+                st.rerun()
+
+    current_terms = list(categories.get(active_cat, []))
+
+    # Quick-add single-line form (Enter immediately appends & clears; supports batch paste)
+    with st.form("tab2_glossary_add_form", clear_on_submit=True, border=False):
+        f_in, f_btn = st.columns([4.6, 1.0], vertical_alignment="bottom")
+        new_raw = f_in.text_input(
+            "新增專有名詞",
+            placeholder="輸入單一詞彙按 Enter 新增（也支援直接貼上逗號／頓號／換行分隔清單批次匯入）",
+            label_visibility="collapsed",
+        )
+        submitted = f_btn.form_submit_button("➕ 加入", use_container_width=True)
+        if submitted and new_raw.strip():
+            incoming = _parse_glossary_input(new_raw)
+            existing_set = set(current_terms)
+            added = [t for t in incoming if t not in existing_set]
+            skipped = len(incoming) - len(added)
+            if added:
+                updated_terms = current_terms + added
+                save_local_glossary(updated_terms, category=active_cat)
+                st.session_state["tab2_glossary_rev"] = st.session_state.get("tab2_glossary_rev", 0) + 1
+                msg = f"已加入 {len(added)} 筆至「{active_cat}」"
+                if skipped:
+                    msg += f"（略過重複 {skipped} 筆）"
+                st.toast(msg, icon="✅")
+                st.rerun()
+            else:
+                st.toast("輸入的詞彙皆已存在於此辭庫中", icon="ℹ️")
+
+    # Removable Tag Chips (compact inline when <=40 terms; searchable expander when >40 so 800+ terms never bloat UI)
+    rev = st.session_state.get("tab2_glossary_rev", 0)
+    if not current_terms:
+        st.caption("目前此分類尚無專有名詞，請於上方輸入框新增。")
+        return []
+
+    if len(current_terms) <= 40:
+        kept_terms = st.multiselect(
+            f"已收錄詞彙（共 {len(current_terms)} 筆｜點標籤 × 單筆移除）",
+            options=current_terms,
+            default=current_terms,
+            key=f"tab2_gl_chips_{active_cat}_{rev}",
+        )
+        if len(kept_terms) != len(current_terms):
+            removed = [t for t in current_terms if t not in set(kept_terms)]
+            save_local_glossary(kept_terms, category=active_cat)
+            st.session_state["tab2_glossary_rev"] = rev + 1
+            st.toast(f"已移除：{'、'.join(removed)}", icon="🗑️")
+            st.rerun()
+        return kept_terms
+
+    st.caption(
+        f"📚 已收錄 **{len(current_terms)} 筆**（已自動去重｜Whisper 自動精選罕見字代表詞 ≤180 token，本地校對自動依發音動態篩選 Top 50 相關詞）"
+    )
+    with st.expander(f"🏷️ 搜尋或單筆移除詞彙（共 {len(current_terms)} 筆）", expanded=False):
+        q = st.text_input(
+            "搜尋詞彙",
+            placeholder="輸入關鍵字篩選（留空顯示前 60 筆）",
+            label_visibility="collapsed",
+            key=f"tab2_gl_search_{active_cat}",
+        ).strip()
+        if q:
+            visible_terms = [t for t in current_terms if q.lower() in t.lower()]
+        else:
+            visible_terms = current_terms[:60]
+
+        if not visible_terms:
+            st.caption(f"找不到包含「{q}」的詞彙。")
+        else:
+            note = f"符合「{q}」共 {len(visible_terms)} 筆" if q else f"顯示前 {len(visible_terms)} / {len(current_terms)} 筆（輸入關鍵字可精準定位）"
+            kept_vis = st.multiselect(
+                f"{note}｜點標籤 × 單筆移除",
+                options=visible_terms,
+                default=visible_terms,
+                key=f"tab2_gl_chips_{active_cat}_{rev}_{q}",
+            )
+            if len(kept_vis) != len(visible_terms):
+                removed_set = set(visible_terms) - set(kept_vis)
+                remaining_all = [t for t in current_terms if t not in removed_set]
+                save_local_glossary(remaining_all, category=active_cat)
+                st.session_state["tab2_glossary_rev"] = rev + 1
+                st.toast(f"已移除：{'、'.join(sorted(removed_set))}", icon="🗑️")
+                st.rerun()
+    return current_terms
 
 
 def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
@@ -1206,11 +1356,10 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
         if not candidates:
             st.info(f"`{batch_dir}` 內尚無支援的音訊或影片檔。")
         else:
-            sel_all = st.checkbox(f"全選全部檔案（共 {len(candidates)} 檔）", value=True, key="tab2_batch_all")
             selected_batch_inputs = st.multiselect(
-                "選擇要批次轉錄的檔案：",
+                f"選擇要批次轉錄的檔案（共 {len(candidates)} 檔，預設全選，可點 × 移除）：",
                 options=candidates,
-                default=candidates if sel_all else [],
+                default=candidates,
                 format_func=lambda p: f"{p.name} ({_format_size(p.stat().st_size)})",
                 key="tab2_batch_files",
             )
@@ -1297,6 +1446,10 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
         )
 
     st.divider()
+    st.subheader("2. 專有名詞辭庫（Whisper 與本地校對共用）")
+    glossary_terms = _render_glossary_manager()
+
+    st.divider()
     whisper_guide_tip = html.escape(
         "• 模型：繁中教學首選 large-v3-turbo（準度近 large-v3、快 4 倍）；small/base/tiny 僅適英文或粗測\n"
         "• 裝置：cuda（NVIDIA GPU 加速，2 分鐘音訊約 9 秒）；cpu（免顯存，約 40～90 秒）\n"
@@ -1304,7 +1457,7 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
         quote=True,
     )
     st.markdown(
-        f'<div class="vc-info-hdr">2. Whisper 轉錄參數與專有名詞提示'
+        f'<div class="vc-info-hdr">3. Whisper 轉錄參數'
         f'<span class="vc-help-dot" title="{whisper_guide_tip}">ⓘ</span></div>',
         unsafe_allow_html=True,
     )
@@ -1360,25 +1513,8 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
         )
         st.caption("指定 zh 避免誤判日／粵語")
 
-    opt_col1, opt_col2 = st.columns([2.2, 1.0])
-    local_glossary = load_local_glossary()
+    opt_col1, opt_col2 = st.columns([1.6, 1.4], vertical_alignment="center")
     with opt_col1:
-        g_hdr, g_save_col = st.columns([3.5, 1.0], vertical_alignment="center")
-        g_hdr.caption("專有名詞辭庫（本地儲存）")
-        save_glossary_btn = g_save_col.button("💾 儲存辭庫", key="tab2_save_glossary", use_container_width=True)
-        glossary_text = st.text_area(
-            "專有名詞提示清單",
-            value="、".join(local_glossary),
-            height=80,
-            label_visibility="collapsed",
-            placeholder="以頓號或逗號分隔輸入領域專有名詞（將同步用於 Whisper 與本地模型校對）",
-            key="tab2_glossary",
-        )
-        if save_glossary_btn:
-            saved_terms = _parse_glossary_input(glossary_text)
-            save_local_glossary(saved_terms)
-            st.toast(f"已儲存 {len(saved_terms)} 筆專有名詞至本機辭庫", icon="💾")
-    with opt_col2:
         max_chars = st.slider(
             "SRT 每行字數上限",
             min_value=10,
@@ -1386,6 +1522,7 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
             value=15,
             key="tab2_max_chars",
         )
+    with opt_col2:
         vad_filter = st.checkbox(
             "啟用 Silero VAD 靜音過濾",
             value=True,
@@ -1394,7 +1531,7 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
         )
 
     st.divider()
-    st.subheader("3. 本地模型字幕校對")
+    st.subheader("4. 本地模型字幕校對與執行")
 
     oll_status = env_status["ollama"]
     oll_ready = bool(oll_status["ready"])
@@ -1402,7 +1539,7 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
     has_local_models = len(detected_models) > 0
 
     persisted_tr, persisted_files, persisted_json = _load_persisted_transcript(selected_input)
-    current_prompt_preview = build_initial_prompt(_parse_glossary_input(glossary_text))
+    current_prompt_preview = build_initial_prompt(glossary_terms)
     config_diffs: list[str] = []
     if persisted_tr is not None and selected_input is not None and _canonical_stem(Path(persisted_tr.source_path)) == _canonical_stem(selected_input):
         config_diffs = _detect_whisper_config_diffs(
@@ -1453,15 +1590,29 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
     run_stt = False
     run_proofread_only = False
     run_batch_stt = False
+    run_batch_proofread_only = False
 
     with oll_col3:
         if tab2_workflow == "多檔批次轉錄":
-            run_batch_stt = st.button(
-                f"🎙️ 批次轉錄（{len(selected_batch_inputs)} 檔）",
+            batch_ready_tr = [
+                p for p in selected_batch_inputs
+                if (OUTPUTS_DIR / f"{_canonical_stem(p)}_transcript.json").is_file()
+            ]
+            can_batch_po = bool(batch_ready_tr and oll_ready and has_local_models)
+            b_act1, b_act2 = st.columns(2)
+            run_batch_stt = b_act1.button(
+                f"🎙️ 批次 Whisper（{len(selected_batch_inputs)}）",
                 type="primary",
                 use_container_width=True,
                 disabled=len(selected_batch_inputs) == 0,
                 key="tab2_batch_run_btn",
+            )
+            run_batch_proofread_only = b_act2.button(
+                f"✨ 批次本地校對（{len(batch_ready_tr)}）",
+                use_container_width=True,
+                disabled=not can_batch_po,
+                help="針對所選檔案中已有原始逐字稿的項目，直接執行本地模型校對（免重跑 Whisper）。",
+                key="tab2_batch_po_btn",
             )
         else:
             can_po = bool(persisted_tr and oll_ready and has_local_models)
@@ -1492,7 +1643,6 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
         if run_batch_stt and selected_batch_inputs:
             progress_bar = st.progress(0.0)
             status_box = st.empty()
-            glossary_terms = _parse_glossary_input(glossary_text)
             init_prompt = build_initial_prompt(glossary_terms)
             rows: list[dict[str, str]] = []
             total = len(selected_batch_inputs)
@@ -1556,12 +1706,67 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
             progress_bar.progress(1.0)
             status_box.success(f"批次轉錄完成（共 {total} 檔）！")
             st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+        if run_batch_proofread_only and selected_batch_inputs and ollama_model:
+            targets: list[tuple[Path, Path]] = []
+            for item_path in selected_batch_inputs:
+                tr_json = OUTPUTS_DIR / f"{_canonical_stem(item_path)}_transcript.json"
+                if tr_json.is_file():
+                    targets.append((item_path, tr_json))
+            if targets:
+                progress_bar = st.progress(0.0)
+                status_box = st.empty()
+                rows = []
+                total = len(targets)
+                for idx, (item_path, tr_json) in enumerate(targets):
+                    t0 = time.perf_counter()
+
+                    def _bpo_cb(ratio: float, msg: str, _i: int = idx, _name: str = item_path.name) -> None:
+                        overall = (_i + ratio * 0.98) / total
+                        progress_bar.progress(min(max(overall, 0.0), 1.0))
+                        status_box.info(f"[{_i + 1}/{total}] {_name} — {msg}（總進度 {overall * 100:.0f}%）")
+
+                    try:
+                        tr_obj = TranscriptResult.model_validate_json(tr_json.read_text(encoding="utf-8"))
+                        tr_obj.proofread_model = ollama_model
+                        tr_obj.proofread_segments = proofread_with_ollama(
+                            tr_obj.segments,
+                            model=ollama_model,
+                            glossary_terms=glossary_terms,
+                            max_chars_per_line=max_chars,
+                            remove_stutter=remove_stutter,
+                            progress_callback=_bpo_cb,
+                        )
+                        exported = export_transcript_outputs(
+                            tr_obj,
+                            max_chars_per_line=max_chars,
+                            also_save_beside_source=save_beside_source,
+                        )
+                        pr_out = exported.get("proofread_srt") or exported["srt"]
+                        rows.append({
+                            "檔案": item_path.name,
+                            "校對模型": ollama_model,
+                            "輸出字幕": pr_out.name,
+                            "耗時": f"{time.perf_counter() - t0:.1f}s",
+                            "狀態": "✅ 完成",
+                        })
+                    except Exception as exc:
+                        rows.append({
+                            "檔案": item_path.name,
+                            "校對模型": ollama_model,
+                            "輸出字幕": str(exc),
+                            "耗時": f"{time.perf_counter() - t0:.1f}s",
+                            "狀態": "❌ 失敗",
+                        })
+
+                progress_bar.progress(1.0)
+                status_box.success(f"批次本地校對完成（共 {total} 檔）！")
+                st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
         return
 
     if run_proofread_only and persisted_tr and ollama_model:
         progress_bar = st.progress(0.0)
         status_box = st.empty()
-        glossary_terms = _parse_glossary_input(glossary_text)
 
         def _po_cb(ratio: float, msg: str) -> None:
             pct = min(max(ratio * 0.96, 0.0), 0.96)
@@ -1599,7 +1804,6 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
     if selected_input and run_stt:
         progress_bar = st.progress(0.0)
         status_box = st.empty()
-        glossary_terms = _parse_glossary_input(glossary_text)
         init_prompt = build_initial_prompt(glossary_terms)
 
         needs_extract = selected_input.suffix.lower() in VIDEO_EXTENSIONS
@@ -1685,7 +1889,7 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
 
     if last_result:
         st.divider()
-        st.subheader("4. 轉錄結果")
+        st.subheader("5. 轉錄結果")
         if restored_caption:
             st.caption(restored_caption)
 
@@ -1898,18 +2102,120 @@ def _segment_stats(segments: list[EditSegment]) -> dict[str, tuple[int, float]]:
     return {k: (int(v[0]), round(v[1], 1)) for k, v in stats.items()}
 
 
-def _guess_subtitle_for_proxy(proxy_path: Path) -> Optional[Path]:
-    """Match a proxy file to its best Module 2 .srt subtitle (preferring newest proofread variant)."""
+_FINAL_SUFFIX_MARKERS: tuple[str, ...] = (
+    "f",
+    "final",
+    "edit",
+    "edited",
+    "cut",
+    "master",
+    "out",
+    "export",
+    "成片",
+    "完成",
+)
+
+
+def _guess_subtitle_for_proxy(
+    proxy_path: Path,
+    extra_dirs: Optional[list[Path]] = None,
+) -> Optional[Path]:
+    """Match a video file to its exact-stem Module 2 .srt subtitle (preferring newest proofread variant).
+
+    Carefully avoids confusing a raw video `clip.mp4` with its final-edited `clip_F.srt`.
+    """
     stem = _canonical_stem(proxy_path)
-    all_srts = sorted(
-        OUTPUTS_DIR.glob(f"{stem}*.srt"),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    if not all_srts:
+    stem_l = stem.lower()
+    stem_is_final = any(stem_l.endswith(f"_{m}") or stem_l.endswith(f"-{m}") for m in _FINAL_SUFFIX_MARKERS)
+
+    search_dirs: list[Path] = [OUTPUTS_DIR]
+    if proxy_path.parent.is_dir():
+        search_dirs.append(proxy_path.parent)
+    for d in extra_dirs or []:
+        if d.is_dir():
+            search_dirs.append(d)
+
+    seen_paths: set[str] = set()
+    matched: list[Path] = []
+    for folder in search_dirs:
+        if not folder.is_dir():
+            continue
+        for p in folder.glob("*.srt"):
+            rp = str(p.resolve())
+            if rp in seen_paths:
+                continue
+            seen_paths.add(rp)
+            ps = p.stem
+            if ps == stem:
+                matched.append(p)
+                continue
+            if ps.startswith(f"{stem}_"):
+                rem = ps[len(stem) + 1 :]
+                rem_head = rem.split("_", 1)[0].lower()
+                # If this is a raw video (not *_F), do NOT mistakenly grab clip_F.srt or clip_F_gemma4.srt
+                if not stem_is_final and rem_head in _FINAL_SUFFIX_MARKERS:
+                    continue
+                matched.append(p)
+
+    if not matched:
         return None
-    proofread = [p for p in all_srts if p.name != f"{stem}.srt"]
-    return proofread[0] if proofread else all_srts[0]
+    matched.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    proofread = [p for p in matched if p.stem != stem]
+    return proofread[0] if proofread else matched[0]
+
+
+def _guess_final_video_for_raw(raw_video: Path, candidates: list[Path]) -> Optional[Path]:
+    """Smartly match a raw video to its corresponding edited final video (supports `_F`, `_final`, prefix & fuzzy)."""
+    raw_resolved = raw_video.resolve()
+    raw_stem = _canonical_stem(raw_video)
+    raw_l = raw_stem.lower()
+    # Also strip trailing _raw/_orig if user named raw clips that way
+    base_l = re.sub(r"(?:[_-](?:raw|orig|original|src|原片))$", "", raw_l)
+
+    scored: list[tuple[float, float, Path]] = []
+    for cand in candidates:
+        try:
+            if cand.resolve() == raw_resolved:
+                continue
+        except OSError:
+            continue
+        c_stem = _canonical_stem(cand)
+        c_l = c_stem.lower()
+        score = 0.0
+
+        # Priority 1: Exact conventional suffix like `<stem>_F`, `<stem>_final`, `<stem>_成片`
+        for marker in _FINAL_SUFFIX_MARKERS:
+            if c_l in (f"{raw_l}_{marker}", f"{raw_l}-{marker}", f"{base_l}_{marker}", f"{base_l}-{marker}"):
+                score = 100.0
+                break
+            if c_l.startswith(f"{raw_l}_{marker}_") or c_l.startswith(f"{raw_l}-{marker}-"):
+                score = max(score, 95.0)
+
+        # Priority 2: Same prefix (`<stem>_...`)
+        if score == 0.0 and (c_l.startswith(f"{raw_l}_") or c_l.startswith(f"{raw_l}-")):
+            score = 80.0
+        elif score == 0.0 and base_l != raw_l and (c_l.startswith(f"{base_l}_") or c_l.startswith(f"{base_l}-")):
+            score = 78.0
+        # Priority 3: Substring containment (for names like `2026_lesson01_raw` vs `lesson01_F`)
+        elif score == 0.0 and len(base_l) >= 4 and (base_l in c_l or (len(c_l) >= 4 and c_l in base_l)):
+            score = 65.0
+        # Priority 4: High filename similarity
+        elif score == 0.0:
+            ratio = SequenceMatcher(None, base_l, c_l).ratio()
+            if ratio >= 0.72:
+                score = 40.0 + ratio * 20.0
+
+        if score > 0.0:
+            try:
+                mtime = cand.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            scored.append((score, mtime, cand))
+
+    if not scored:
+        return None
+    scored.sort(key=lambda item: (-item[0], -item[1]))
+    return scored[0][2]
 
 
 def _render_cost_estimate_box(
@@ -2164,7 +2470,16 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
                 st.warning("提醒：此原片路徑目前在本機找不到，匯出 XML 前請確認路徑正確。")
 
         st.divider()
-        st.subheader("2. 附加逐字稿與剪輯重點 Prompt")
+        criteria_tip = html.escape(
+            "• 系統固定產出：Gemini 會依時間軸輸出「整片摘要」與每個區段的「三色標籤（綠保留／紅可刪／黃確認）＋中文判斷理由」，供匯出 Premiere XML。\n"
+            "• 下方欄位作用：只需用自然語言定義你希望如何分類（不需寫英文欄位名或格式語法），後端會自動隔離成純判斷條件並與風格萃取器無縫對接。",
+            quote=True,
+        )
+        st.markdown(
+            f'<div class="vc-info-hdr">2. 附加逐字稿與剪輯規則'
+            f'<span class="vc-help-dot" title="{criteria_tip}">ⓘ</span></div>',
+            unsafe_allow_html=True,
+        )
         srt_files = sorted(
             OUTPUTS_DIR.glob("*.srt"),
             key=lambda p: p.stat().st_mtime,
@@ -2192,36 +2507,16 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
         if not transcript_choice.startswith("（") and Path(transcript_choice).is_file():
             transcript_text = _load_transcript_for_gemini(Path(transcript_choice))
 
-        tpl_keys = list(DEFAULT_PROMPT_TEMPLATES.keys())
-        if "tab3_prompt_text" not in st.session_state:
-            st.session_state["tab3_prompt_text"] = DEFAULT_PROMPT_TEMPLATES[tpl_keys[0]]
-
-        def _sync_single_prompt() -> None:
-            chosen = st.session_state.get("tab3_prompt_tpl", tpl_keys[0])
-            st.session_state["tab3_prompt_text"] = DEFAULT_PROMPT_TEMPLATES.get(chosen, "")
-
-        st.selectbox(
-            "剪輯指示",
-            options=tpl_keys,
-            on_change=_sync_single_prompt,
-            key="tab3_prompt_tpl",
-        )
-        prompt_instruction = st.text_area(
-            "剪輯指示內容",
-            height=105,
-            label_visibility="collapsed",
-            key="tab3_prompt_text",
-        )
+        editing_criteria = _render_criteria_slots("tab3_single")
     else:
         st.subheader("1. 批次選取代理影片（自動配對原片與逐字稿）")
         if not proxies:
             st.info(f"`{PROXIES_DIR}` 內尚無代理影片，請先於「FFmpeg 轉檔器」批次產生 Proxy。")
         else:
-            sel_all = st.checkbox(f"全選所有代理影片（共 {len(proxies)} 檔）", value=True, key="tab3_batch_all")
             chosen_proxies = st.multiselect(
-                "選擇要批次分析的代理影片：",
+                f"選擇要批次分析的代理影片（共 {len(proxies)} 檔，預設全選，可點 × 移除）：",
                 options=proxies,
-                default=proxies if sel_all else [],
+                default=proxies,
                 format_func=lambda p: f"{p.name} ({_format_size(p.stat().st_size)})",
                 key="tab3_batch_proxies",
             )
@@ -2239,27 +2534,17 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
             if preview_rows:
                 st.dataframe(pd.DataFrame(preview_rows), use_container_width=True, hide_index=True)
 
-        st.subheader("2. 批次共用剪輯重點 Prompt")
-        tpl_keys = list(DEFAULT_PROMPT_TEMPLATES.keys())
-        if "tab3_batch_prompt_text" not in st.session_state:
-            st.session_state["tab3_batch_prompt_text"] = DEFAULT_PROMPT_TEMPLATES[tpl_keys[0]]
-
-        def _sync_batch_prompt() -> None:
-            chosen = st.session_state.get("tab3_batch_prompt_tpl", tpl_keys[0])
-            st.session_state["tab3_batch_prompt_text"] = DEFAULT_PROMPT_TEMPLATES.get(chosen, "")
-
-        st.selectbox(
-            "剪輯指示",
-            options=tpl_keys,
-            on_change=_sync_batch_prompt,
-            key="tab3_batch_prompt_tpl",
+        criteria_tip = html.escape(
+            "• 系統固定產出：每支影片皆依時間軸輸出「三色標籤（綠保留／紅可刪／黃確認）＋中文判斷理由」。\n"
+            "• 下方欄位僅定義分類準則，與風格萃取器 1 對 1 對應，確保批次風格一致。",
+            quote=True,
         )
-        prompt_instruction = st.text_area(
-            "批次剪輯指示內容",
-            height=95,
-            label_visibility="collapsed",
-            key="tab3_batch_prompt_text",
+        st.markdown(
+            f'<div class="vc-info-hdr">2. 批次共用剪輯規則'
+            f'<span class="vc-help-dot" title="{criteria_tip}">ⓘ</span></div>',
+            unsafe_allow_html=True,
         )
+        editing_criteria = _render_criteria_slots("tab3_batch")
 
     st.divider()
     st.subheader("3. AI 分析設定")
@@ -2366,12 +2651,12 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
                         original_video_path=orig_path_str,
                         configs=[(model_a, mode_a), (model_b, mode_b)],
                         service_tier=service_tier,
-                        prompt_instruction=prompt_instruction,
+                        criteria=editing_criteria,
                         transcript_text=transcript_text,
                         progress_callback=_gem_progress,
                     )
                     st.session_state["last_analysis_runs"] = runs
-                    status_box.success("A/B 雙組分析完成並已儲存 JSON！可於下方檢視或切換至「A/B 比對與匯出」並列比對。")
+                    status_box.success("A/B 雙組分析完成並已儲存 JSON！可於下方檢視或切換至「A/B 分析與風格萃取」並列比對。")
                 else:
                     run = analyze_video(
                         proxy_video_path=selected_proxy,
@@ -2379,7 +2664,7 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
                         model=model_a,
                         mode=mode_a,
                         service_tier=service_tier,
-                        prompt_instruction=prompt_instruction,
+                        criteria=editing_criteria,
                         transcript_text=transcript_text,
                         progress_callback=_gem_progress,
                     )
@@ -2434,7 +2719,7 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
                         model=model_a,
                         mode=mode_a,
                         service_tier=service_tier,
-                        prompt_instruction=prompt_instruction,
+                        criteria=editing_criteria,
                         transcript_text=tr_txt,
                         progress_callback=_bg_cb,
                     )
@@ -2472,7 +2757,430 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
             st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
 
-def _render_tab4_ab_and_exports() -> None:
+def _build_all_criteria_templates() -> dict[str, EditingCriteria]:
+    """Merge local distilled StyleProfiles (shown first) with built-in structured templates."""
+    combined: dict[str, EditingCriteria] = {}
+    store = load_style_store()
+    for prof in store.profiles:
+        combined[f"🎨 [個人風格] {prof.name}"] = prof.to_criteria()
+    combined.update(DEFAULT_CRITERIA_TEMPLATES)
+    return combined
+
+
+def _render_criteria_slots(prefix: str) -> EditingCriteria:
+    """Render 1-to-1 structured natural-language editing rule slots synced with style templates."""
+    templates = _build_all_criteria_templates()
+    tpl_keys = list(templates.keys())
+    k_tpl = f"{prefix}_tpl"
+    k_keep = f"{prefix}_keep"
+    k_cut = f"{prefix}_cut"
+    k_rev = f"{prefix}_review"
+    k_pace = f"{prefix}_pacing"
+
+    if k_keep not in st.session_state:
+        first = templates[tpl_keys[0]]
+        st.session_state[k_keep] = first.keep_criteria
+        st.session_state[k_cut] = first.cut_criteria
+        st.session_state[k_rev] = first.review_criteria
+        st.session_state[k_pace] = first.pacing_notes
+
+    def _sync_slots() -> None:
+        all_t = _build_all_criteria_templates()
+        chosen = st.session_state.get(k_tpl, tpl_keys[0])
+        crit = all_t.get(chosen)
+        if crit is not None:
+            st.session_state[k_keep] = crit.keep_criteria
+            st.session_state[k_cut] = crit.cut_criteria
+            st.session_state[k_rev] = crit.review_criteria
+            st.session_state[k_pace] = crit.pacing_notes
+
+    st.selectbox(
+        "剪輯風格範本（選擇後自動帶入下方 4 格規則，仍可微調）",
+        options=tpl_keys,
+        on_change=_sync_slots,
+        key=k_tpl,
+    )
+    r1c1, r1c2 = st.columns(2)
+    with r1c1:
+        keep_val = st.text_area(
+            "🟢 綠色保留標準（什麼片段要留？）",
+            height=78,
+            key=k_keep,
+        )
+    with r1c2:
+        cut_val = st.text_area(
+            "🔴 紅色可刪標準（什麼片段要砍？）",
+            height=78,
+            key=k_cut,
+        )
+    r2c1, r2c2 = st.columns(2)
+    with r2c1:
+        rev_val = st.text_area(
+            "🟡 黃色待確認標準（什麼情況交給你複查？）",
+            height=78,
+            key=k_rev,
+        )
+    with r2c2:
+        pace_val = st.text_area(
+            "⏱️ 節奏與額外規則（選填）",
+            height=78,
+            placeholder="例如：精華壓在 60 秒內、重複段先保留由我進 PR 快轉",
+            key=k_pace,
+        )
+    return EditingCriteria(
+        keep_criteria=keep_val,
+        cut_criteria=cut_val,
+        review_criteria=rev_val,
+        pacing_notes=pace_val,
+    )
+
+
+def _render_style_distiller_section(env_status: dict[str, dict[str, object]]) -> None:
+    """Render Stage-A (pair comparison) & Stage-B (multi-sample distillation) Style Distiller."""
+    st.subheader("2. 🎨 個人剪輯風格萃取器（原片 vs. 成片）")
+    st.caption(
+        "上傳或選取「未剪輯原片」與「你已剪好的成片」，由 Gemini 反推你的保留／刪除原則並存為個人風格檔，"
+        "自動同步至「Gemini 剪輯助手 → 剪輯指示」。"
+    )
+
+    gem_ready = bool(env_status["gemini"]["ready"])
+    if not gem_ready:
+        st.warning("尚未設定有效的 `GEMINI_API_KEY`，請於 `.env` 設定後點擊側邊欄 🔄 即可啟用風格萃取。")
+
+    proxies = sorted(list_video_files(PROXIES_DIR), key=lambda p: p.stat().st_mtime, reverse=True)
+    all_output_srts = sorted(OUTPUTS_DIR.glob("*.srt"), key=lambda p: p.stat().st_mtime, reverse=True)
+
+    col_raw, col_fin = st.columns(2)
+    raw_video: Optional[Path] = None
+    final_video: Optional[Path] = None
+    raw_srt_path: Optional[Path] = None
+    final_srt_path: Optional[Path] = None
+
+    with col_raw:
+        st.markdown("**① 未剪輯原片（建議用 Proxy）**")
+        raw_src_mode = st.radio(
+            "原片來源",
+            options=["工作區 proxies/", "自訂資料夾"],
+            horizontal=True,
+            label_visibility="collapsed",
+            key="style_raw_src_mode",
+        )
+        if raw_src_mode == "工作區 proxies/":
+            if proxies:
+                raw_video = st.selectbox(
+                    "選取原片 Proxy",
+                    options=proxies,
+                    format_func=lambda p: f"{p.name} ({_format_size(p.stat().st_size)})",
+                    key="style_raw_proxy_sel",
+                )
+            else:
+                st.info("`proxies/` 尚無代理影片，可切換「自訂資料夾」選取。")
+        else:
+            raw_dir_str = _render_folder_picker_row(
+                label="原片資料夾",
+                input_key="style_raw_ext_dir",
+                default_value=str(PROXIES_DIR),
+                show_rescan=False,
+            )
+            raw_cands = list_video_files(clean_user_path(raw_dir_str)) if raw_dir_str.strip() else []
+            if raw_cands:
+                raw_video = st.selectbox(
+                    "選取原片檔案",
+                    options=raw_cands,
+                    format_func=lambda p: f"{p.name} ({_format_size(p.stat().st_size)})",
+                    key="style_raw_ext_sel",
+                )
+            elif raw_dir_str.strip():
+                st.caption("此資料夾內尚無影片檔。")
+
+        raw_srt_pool = list(all_output_srts)
+        if raw_video and raw_video.parent.is_dir():
+            seen_r = {str(p.resolve()) for p in raw_srt_pool}
+            for rs in sorted(raw_video.parent.glob("*.srt"), key=lambda p: p.stat().st_mtime, reverse=True):
+                if str(rs.resolve()) not in seen_r:
+                    raw_srt_pool.insert(0, rs)
+                    seen_r.add(str(rs.resolve()))
+
+        guessed_raw_srt = _guess_subtitle_for_proxy(raw_video) if raw_video else None
+        raw_srt_opts = ["（不附原片字幕）"] + [str(p) for p in raw_srt_pool]
+        raw_sig = str(raw_video.resolve()) if raw_video else ""
+        if st.session_state.get("_style_last_raw_for_srt") != raw_sig:
+            st.session_state["_style_last_raw_for_srt"] = raw_sig
+            st.session_state["style_raw_srt_sel"] = (
+                str(guessed_raw_srt) if (guessed_raw_srt and str(guessed_raw_srt) in raw_srt_opts) else raw_srt_opts[0]
+            )
+        elif st.session_state.get("style_raw_srt_sel") not in raw_srt_opts:
+            st.session_state["style_raw_srt_sel"] = raw_srt_opts[0]
+
+        raw_srt_choice = st.selectbox(
+            "原片字幕 .srt（自動對應，可手動更改）",
+            options=raw_srt_opts,
+            format_func=lambda x: x if x.startswith("（") else Path(x).name,
+            key="style_raw_srt_sel",
+        )
+        if not raw_srt_choice.startswith("（") and Path(raw_srt_choice).is_file():
+            raw_srt_path = Path(raw_srt_choice)
+
+    with col_fin:
+        st.markdown("**② 剪輯完成成片（你的參考範本）**")
+        fin_src_mode = st.radio(
+            "成片來源",
+            options=["自訂資料夾（成片）", "工作區 proxies/"],
+            horizontal=True,
+            label_visibility="collapsed",
+            key="style_fin_src_mode",
+        )
+        fin_matched_auto = False
+        if fin_src_mode == "工作區 proxies/":
+            if proxies:
+                guessed_fin = _guess_final_video_for_raw(raw_video, proxies) if raw_video else None
+                fin_sync_sig = f"proxy::{raw_sig}::{len(proxies)}"
+                if st.session_state.get("_style_last_fin_proxy_sig") != fin_sync_sig:
+                    st.session_state["_style_last_fin_proxy_sig"] = fin_sync_sig
+                    if guessed_fin and guessed_fin in proxies:
+                        st.session_state["style_fin_proxy_sel"] = guessed_fin
+                elif st.session_state.get("style_fin_proxy_sel") not in proxies:
+                    st.session_state["style_fin_proxy_sel"] = proxies[0]
+                final_video = st.selectbox(
+                    "選取成片 Proxy",
+                    options=proxies,
+                    format_func=lambda p: f"{p.name} ({_format_size(p.stat().st_size)})",
+                    key="style_fin_proxy_sel",
+                )
+                fin_matched_auto = bool(guessed_fin and final_video and guessed_fin == final_video)
+            else:
+                st.info("`proxies/` 尚無代理影片。")
+        else:
+            fin_dir_str = _render_folder_picker_row(
+                label="成片資料夾",
+                input_key="style_fin_ext_dir",
+                default_value="",
+                placeholder="點右側「📂 瀏覽」選擇剪輯成片資料夾",
+                show_rescan=False,
+            )
+            fin_cands = list_video_files(clean_user_path(fin_dir_str)) if fin_dir_str.strip() else []
+            if fin_cands:
+                guessed_fin = _guess_final_video_for_raw(raw_video, fin_cands) if raw_video else None
+                fin_sync_sig = f"ext::{raw_sig}::{fin_dir_str}::{len(fin_cands)}"
+                if st.session_state.get("_style_last_fin_ext_sig") != fin_sync_sig:
+                    st.session_state["_style_last_fin_ext_sig"] = fin_sync_sig
+                    if guessed_fin and guessed_fin in fin_cands:
+                        st.session_state["style_fin_ext_sel"] = guessed_fin
+                elif st.session_state.get("style_fin_ext_sel") not in fin_cands:
+                    st.session_state["style_fin_ext_sel"] = fin_cands[0]
+                final_video = st.selectbox(
+                    "選取成片檔案",
+                    options=fin_cands,
+                    format_func=lambda p: f"{p.name} ({_format_size(p.stat().st_size)})",
+                    key="style_fin_ext_sel",
+                )
+                fin_matched_auto = bool(guessed_fin and final_video and guessed_fin == final_video)
+            elif fin_dir_str.strip():
+                st.caption("此資料夾內尚無影片檔。")
+
+        if fin_matched_auto and final_video:
+            st.caption(f"✨ 已自動配對成片：`{final_video.name}`")
+        if final_video and final_video.stat().st_size > 60 * 1024 * 1024:
+            st.caption("💡 成片大於 60 MB，建議先在「FFmpeg 轉檔器」壓成 480p Proxy 上傳更快。")
+
+        fin_srt_pool = list(all_output_srts)
+        if final_video and final_video.parent.is_dir():
+            beside_srts = sorted(final_video.parent.glob("*.srt"), key=lambda p: p.stat().st_mtime, reverse=True)
+            seen = {str(p.resolve()) for p in fin_srt_pool}
+            for bs in beside_srts:
+                if str(bs.resolve()) not in seen:
+                    fin_srt_pool.insert(0, bs)
+                    seen.add(str(bs.resolve()))
+
+        guessed_fin_srt = _guess_subtitle_for_proxy(final_video) if final_video else None
+        fin_srt_opts = ["（不附成片字幕）"] + [str(p) for p in fin_srt_pool]
+        fin_sig = str(final_video.resolve()) if final_video else ""
+        if st.session_state.get("_style_last_fin_for_srt") != fin_sig:
+            st.session_state["_style_last_fin_for_srt"] = fin_sig
+            st.session_state["style_fin_srt_sel"] = (
+                str(guessed_fin_srt) if (guessed_fin_srt and str(guessed_fin_srt) in fin_srt_opts) else fin_srt_opts[0]
+            )
+        elif st.session_state.get("style_fin_srt_sel") not in fin_srt_opts:
+            st.session_state["style_fin_srt_sel"] = fin_srt_opts[0]
+
+        fin_srt_choice = st.selectbox(
+            "成片字幕 .srt（自動對應，可手動更改）",
+            options=fin_srt_opts,
+            format_func=lambda x: x if x.startswith("（") else Path(x).name,
+            key="style_fin_srt_sel",
+        )
+        if not fin_srt_choice.startswith("（") and Path(fin_srt_choice).is_file():
+            final_srt_path = Path(fin_srt_choice)
+
+    mode_labels = {
+        "agentic": "Agentic 動態讀取（省 Token）",
+        "static_1fps": "Static 1 FPS（穩定均勻）",
+        "static_2fps_reasoning": "Static 2 FPS＋深度推理",
+    }
+    s_col1, s_col2, s_col3 = st.columns([1.3, 1.5, 1.2], vertical_alignment="bottom")
+    with s_col1:
+        st_model = st.selectbox("分析模型", options=GEMINI_MODEL_OPTIONS, index=0, key="style_model")
+    with s_col2:
+        st_mode = st.selectbox(
+            "影片處理模式",
+            options=["agentic", "static_1fps", "static_2fps_reasoning"],
+            index=0,
+            format_func=lambda m: mode_labels[m],
+            key="style_mode",
+        )
+    with s_col3:
+        st_flex = st.checkbox("⚡ Flex 省錢模式（50% off）", value=False, key="style_flex")
+    st_tier = "flex" if st_flex else "standard"
+
+    raw_tr_txt = _load_transcript_for_gemini(raw_srt_path) if raw_srt_path else ""
+    fin_tr_txt = _load_transcript_for_gemini(final_srt_path) if final_srt_path else ""
+
+    if raw_video and final_video:
+        raw_d = _cached_probe_duration(str(raw_video), raw_video.stat().st_mtime)
+        fin_d = _cached_probe_duration(str(final_video), final_video.stat().st_mtime)
+        _render_cost_estimate_box(
+            [raw_d, fin_d],
+            [(st_model, st_mode)],
+            st_tier,
+            transcript_chars=len(raw_tr_txt) + len(fin_tr_txt),
+        )
+
+    same_file_warn = bool(raw_video and final_video and raw_video.resolve() == final_video.resolve())
+    if same_file_warn:
+        st.warning("原片與成片目前選到同一個檔案，請分別選擇未剪輯原片與剪輯成片。")
+
+    can_extract = bool(gem_ready and raw_video and final_video and not same_file_warn)
+    if st.button(
+        "🎨 開始比對並萃取剪輯風格（階段 A）" + ("｜Flex 半價" if st_flex else ""),
+        type="primary",
+        use_container_width=True,
+        disabled=not can_extract,
+        key="style_extract_btn",
+    ):
+        pbar = st.progress(0.0)
+        sbox = st.empty()
+
+        def _st_cb(ratio: float, msg: str) -> None:
+            pbar.progress(min(max(ratio, 0.0), 1.0))
+            sbox.info(msg)
+
+        try:
+            rec = extract_style_from_pair(
+                raw_video_path=raw_video,  # type: ignore[arg-type]
+                final_video_path=final_video,  # type: ignore[arg-type]
+                raw_transcript_text=raw_tr_txt,
+                final_transcript_text=fin_tr_txt,
+                model=st_model,
+                mode=st_mode,  # type: ignore[arg-type]
+                service_tier=st_tier,  # type: ignore[arg-type]
+                progress_callback=_st_cb,
+            )
+            pbar.progress(1.0)
+            sbox.success(f"風格樣本萃取完成（耗時 {rec.elapsed_sec:.1f}s｜約 ${rec.estimated_cost_usd:.4f}）！")
+            st.rerun()
+        except Exception as exc:
+            sbox.error(f"風格萃取失敗：{exc}")
+
+    # Stage B: Saved samples & distilled profiles
+    store = load_style_store()
+
+    if store.samples:
+        st.markdown(f"**已萃取樣本（共 {len(store.samples)} 組）**")
+        m_col1, m_col2, m_col3 = st.columns([2.2, 1.4, 1.2], vertical_alignment="bottom")
+        sample_map = {s.sample_id: s for s in store.samples}
+        chosen_ids = m_col1.multiselect(
+            "選擇要整合成風格檔的樣本（階段 B）",
+            options=[s.sample_id for s in store.samples],
+            default=[s.sample_id for s in store.samples],
+            format_func=lambda sid: f"{sample_map[sid].raw_video_name} → {sample_map[sid].final_video_name}",
+            key="style_merge_select",
+        )
+        new_prof_name = m_col2.text_input(
+            "風格檔名稱（選填）",
+            placeholder="例如：實作課標準剪輯風格",
+            key="style_merge_name",
+        )
+        merge_label = "✨ 整合蒸餾風格檔" if len(chosen_ids) >= 2 else "💾 存為個人風格檔"
+        if m_col3.button(
+            merge_label,
+            type="primary",
+            use_container_width=True,
+            disabled=(len(chosen_ids) == 0 or (len(chosen_ids) >= 2 and not gem_ready)),
+            key="style_merge_btn",
+        ):
+            try:
+                with st.spinner("正在整合蒸餾風格指南..."):
+                    prof = merge_style_samples(
+                        samples=[sample_map[sid] for sid in chosen_ids],
+                        model=st_model,
+                        profile_name=new_prof_name,
+                    )
+                st.toast(f"已儲存風格檔「{prof.name}」，可於 Gemini 剪輯助手套用！", icon="🎨")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"整合失敗：{exc}")
+
+        for idx, smp in enumerate(store.samples):
+            hdr = (
+                f"樣本 {idx + 1}：{smp.raw_video_name} ({smp.raw_duration_sec:.0f}s) → "
+                f"{smp.final_video_name} ({smp.final_duration_sec:.0f}s)｜{smp.created_at[:16]}"
+            )
+            with st.expander(hdr, expanded=(idx == 0)):
+                st.markdown(f"**摘要**：{smp.summary}")
+                r1, r2 = st.columns(2)
+                with r1:
+                    st.markdown(f"**🟢 綠色保留標準**\n\n{smp.keep_criteria or '（無）'}")
+                    st.markdown(f"**🟡 黃色待確認標準**\n\n{smp.review_criteria or '（無）'}")
+                with r2:
+                    st.markdown(f"**🔴 紅色可刪標準**\n\n{smp.cut_criteria or '（無）'}")
+                    st.markdown(f"**⏱️ 節奏與額外規則**\n\n{smp.pacing_notes or '（無）'}")
+                b_save, b_del = st.columns([1.4, 0.7])
+                if b_save.button("💾 直接存為風格檔", key=f"style_smp_save_{smp.sample_id}", use_container_width=True):
+                    prof = upsert_style_profile(
+                        name=f"風格（{Path(smp.final_video_name).stem}）",
+                        criteria=smp.to_criteria(),
+                        source_sample_ids=[smp.sample_id],
+                    )
+                    st.toast(f"已建立風格檔「{prof.name}」", icon="🎨")
+                    st.rerun()
+                with b_del.popover("🗑️ 刪除樣本", use_container_width=True):
+                    if st.button("確認刪除", type="primary", key=f"style_smp_del_{smp.sample_id}", use_container_width=True):
+                        delete_style_sample(smp.sample_id)
+                        st.rerun()
+
+    if store.profiles:
+        st.markdown(f"**🎨 已儲存的個人剪輯風格檔（共 {len(store.profiles)} 套｜已同步至 Gemini 剪輯助手）**")
+        for prof in store.profiles:
+            with st.expander(f"🎨 {prof.name}（更新：{prof.updated_at[:16]}）", expanded=False):
+                ed_name = st.text_input("風格檔名稱", value=prof.name, key=f"prof_name_{prof.profile_id}")
+                pc1, pc2 = st.columns(2)
+                ed_keep = pc1.text_area("🟢 綠色保留標準", value=prof.keep_criteria, height=78, key=f"prof_keep_{prof.profile_id}")
+                ed_cut = pc2.text_area("🔴 紅色可刪標準", value=prof.cut_criteria, height=78, key=f"prof_cut_{prof.profile_id}")
+                pc3, pc4 = st.columns(2)
+                ed_rev = pc3.text_area("🟡 黃色待確認標準", value=prof.review_criteria, height=78, key=f"prof_rev_{prof.profile_id}")
+                ed_pace = pc4.text_area("⏱️ 節奏與額外規則", value=prof.pacing_notes, height=78, key=f"prof_pace_{prof.profile_id}")
+                p_save, p_del = st.columns([1.4, 0.7])
+                if p_save.button("💾 儲存修改", key=f"prof_save_{prof.profile_id}", use_container_width=True):
+                    upsert_style_profile(
+                        name=ed_name,
+                        criteria=EditingCriteria(
+                            keep_criteria=ed_keep,
+                            cut_criteria=ed_cut,
+                            review_criteria=ed_rev,
+                            pacing_notes=ed_pace,
+                        ),
+                        source_sample_ids=prof.source_sample_ids,
+                        profile_id=prof.profile_id,
+                    )
+                    st.toast(f"已更新風格檔「{ed_name}」", icon="💾")
+                    st.rerun()
+                with p_del.popover("🗑️ 刪除風格檔", use_container_width=True):
+                    if st.button("確認刪除", type="primary", key=f"prof_del_{prof.profile_id}", use_container_width=True):
+                        delete_style_profile(prof.profile_id)
+                        st.rerun()
+
+
+def _render_tab4_ab_and_style(env_status: dict[str, dict[str, object]]) -> None:
     st.subheader("1. A/B 分析結果並列比對")
 
     run_files = list_analysis_run_files(OUTPUTS_DIR)
@@ -2533,37 +3241,7 @@ def _render_tab4_ab_and_exports() -> None:
             st.error(f"讀取分析 JSON 失敗：{exc}")
 
     st.divider()
-    out_hdr, out_btn = st.columns([4.5, 1.2], vertical_alignment="center")
-    out_hdr.subheader("2. 最近產出檔案")
-    if out_btn.button("📂 開啟輸出資料夾", key="tab4_open_outputs_dir", use_container_width=True):
-        _open_local_file(OUTPUTS_DIR)
-
-    all_outputs = sorted(
-        [p for p in OUTPUTS_DIR.iterdir() if p.is_file()],
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    if not all_outputs:
-        st.caption("目前尚無輸出檔案。")
-    else:
-        if len(all_outputs) > 20:
-            st.caption(f"僅顯示最近 20 筆（共 {len(all_outputs)} 檔，請點擊右上方開啟資料夾檢視全部）")
-        for idx, fpath in enumerate(all_outputs[:20]):
-            stat = fpath.stat()
-            ts = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M")
-            c_name, c_meta, c_open, c_dir, c_del = st.columns([3.4, 1.4, 0.8, 0.8, 0.55], vertical_alignment="center")
-            c_name.markdown(f"`{fpath.name}`")
-            c_meta.caption(f"{_format_size(stat.st_size)}｜{ts}")
-            if c_open.button("📂 開啟", key=f"tab4_open_{idx}_{fpath.name}", use_container_width=True):
-                _open_local_file(fpath)
-            if c_dir.button("📁 位置", key=f"tab4_dir_{idx}_{fpath.name}", use_container_width=True):
-                _reveal_in_explorer(fpath)
-            with c_del.popover("🗑️", use_container_width=True):
-                st.caption(f"確定永久刪除 `{fpath.name}`？")
-                if st.button("確認刪除", type="primary", key=f"tab4_del_{idx}_{fpath.name}", use_container_width=True):
-                    fpath.unlink(missing_ok=True)
-                    st.toast(f"已刪除 {fpath.name}", icon="🗑️")
-                    st.rerun()
+    _render_style_distiller_section(env_status)
 
 
 def main() -> None:
@@ -2575,7 +3253,7 @@ def main() -> None:
             "🎬 FFmpeg 轉檔器",
             "📝 Whisper 轉錄器",
             "🤖 Gemini 剪輯助手",
-            "⚖️ A/B 比對與匯出",
+            "⚖️ A/B 分析與風格萃取",
         ]
     )
 
@@ -2589,7 +3267,7 @@ def main() -> None:
         _render_tab3_gemini(env_status)
 
     with tab4:
-        _render_tab4_ab_and_exports()
+        _render_tab4_ab_and_style(env_status)
 
 
 if __name__ == "__main__":
