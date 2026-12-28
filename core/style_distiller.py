@@ -53,7 +53,11 @@ class StyleExtractionOutput(BaseModel):
     )
     pacing_notes: str = Field(
         default="",
-        description="【節奏與額外規則】簡明繁體中文（1～2 句），切點習慣、語句緩衝或總時長偏好",
+        description="【節奏與量化粒度規則】簡明繁體中文（1～3 句），務必包含量化指標：平均單段長度（秒）、最小需切除的停頓／口吃秒數、壓縮比或成片長度目標",
+    )
+    few_shot_examples: str = Field(
+        default="",
+        description="【風格切分結構示範（Few-Shot）】3～5 行以 `- 起始 ~ 結束s → 標籤：理由` 格式呈現的通用結構範例（依原片與成片的實際切分節奏抽象化，不得含單片專屬名詞）",
     )
 
 
@@ -64,7 +68,11 @@ class StyleMergeOutput(BaseModel):
     keep_criteria: str = Field(..., description="整合去重後的【綠色保留標準】（繁體中文自然語言，不含英文欄位名）")
     cut_criteria: str = Field(..., description="整合去重後的【紅色可刪標準】（繁體中文自然語言，不含英文欄位名）")
     review_criteria: str = Field(..., description="整合去重後的【黃色待確認標準】（繁體中文自然語言，不含英文欄位名）")
-    pacing_notes: str = Field(default="", description="整合去重後的【節奏與額外規則】（繁體中文自然語言）")
+    pacing_notes: str = Field(default="", description="整合去重後的【節奏與量化粒度規則】（含平均段長、最小切除停頓秒數等量化準則）")
+    few_shot_examples: str = Field(
+        default="",
+        description="整合歸納後的 4～5 行【風格切分結構示範（Few-Shot）】，具體展現此風格的切分粒度與跳剪節奏",
+    )
 
 
 class StyleSampleRecord(BaseModel):
@@ -84,6 +92,7 @@ class StyleSampleRecord(BaseModel):
     cut_criteria: str = ""
     review_criteria: str = ""
     pacing_notes: str = ""
+    few_shot_examples: str = ""
     elapsed_sec: float = 0.0
     token_usage: dict[str, int] = Field(default_factory=dict)
     estimated_cost_usd: float = 0.0
@@ -94,6 +103,7 @@ class StyleSampleRecord(BaseModel):
             cut_criteria=self.cut_criteria,
             review_criteria=self.review_criteria,
             pacing_notes=self.pacing_notes,
+            few_shot_examples=self.few_shot_examples,
         )
 
 
@@ -108,6 +118,7 @@ class StyleProfile(BaseModel):
     cut_criteria: str = ""
     review_criteria: str = ""
     pacing_notes: str = ""
+    few_shot_examples: str = ""
     source_sample_ids: list[str] = Field(default_factory=list)
 
     def to_criteria(self) -> EditingCriteria:
@@ -116,6 +127,7 @@ class StyleProfile(BaseModel):
             cut_criteria=self.cut_criteria,
             review_criteria=self.review_criteria,
             pacing_notes=self.pacing_notes,
+            few_shot_examples=self.few_shot_examples,
         )
 
 
@@ -176,6 +188,7 @@ def upsert_style_profile(
                 prof.cut_criteria = criteria.cut_criteria.strip()
                 prof.review_criteria = criteria.review_criteria.strip()
                 prof.pacing_notes = criteria.pacing_notes.strip()
+                prof.few_shot_examples = criteria.few_shot_examples.strip()
                 prof.updated_at = now
                 if source_sample_ids is not None:
                     prof.source_sample_ids = list(source_sample_ids)
@@ -192,6 +205,7 @@ def upsert_style_profile(
         cut_criteria=criteria.cut_criteria.strip(),
         review_criteria=criteria.review_criteria.strip(),
         pacing_notes=criteria.pacing_notes.strip(),
+        few_shot_examples=criteria.few_shot_examples.strip(),
         source_sample_ids=list(source_sample_ids or []),
     )
     store.profiles.insert(0, profile)
@@ -214,6 +228,7 @@ def _make_video_part(file_ref: types.File, mode: AnalysisMode) -> types.Part:
     if mode == "static_1fps":
         return types.Part(
             file_data=file_data,
+            media_processing=types.MediaProcessing.STATIC,
             video_metadata=types.VideoMetadata(fps=1.0),
             media_resolution=types.PartMediaResolution(
                 level=types.PartMediaResolutionLevel.MEDIA_RESOLUTION_LOW
@@ -222,12 +237,16 @@ def _make_video_part(file_ref: types.File, mode: AnalysisMode) -> types.Part:
     if mode == "static_2fps_reasoning":
         return types.Part(
             file_data=file_data,
+            media_processing=types.MediaProcessing.STATIC,
             video_metadata=types.VideoMetadata(fps=2.0),
             media_resolution=types.PartMediaResolution(
                 level=types.PartMediaResolutionLevel.MEDIA_RESOLUTION_MEDIUM
             ),
         )
-    return types.Part(file_data=file_data)
+    return types.Part(
+        file_data=file_data,
+        media_processing=types.MediaProcessing.AGENTIC,
+    )
 
 
 def extract_style_from_pair(
@@ -275,14 +294,15 @@ def extract_style_from_pair(
         prompt_lines = [
             "你是一位資深的教學影片剪輯分析師。請仔細對照下方兩支影片：",
             f"- 【影片 1：未剪輯原片】（時長約 {raw_dur:.1f} 秒）",
-            f"- 【影片 2：剪輯師完成的成片】（時長約 {final_dur:.1f} 秒）",
+            f"- 【影片 2：剪輯師完成的成片】（時長約 {final_dur:.1f} 秒，壓縮保留比約 {(final_dur / max(raw_dur, 1.0)) * 100:.0f}%）",
             "",
-            "你的任務是「反推這位剪輯師的個人剪輯標準」，並直接填寫成 4 個可套用於剪輯助手的結構化自然語言欄位：",
-            "1. `keep_criteria`（綠色保留標準）：比較原片中哪些片段被完整保留在成片裡（畫面構圖、手部特寫、關鍵示範、講解重點）。",
-            "2. `cut_criteria`（紅色可刪標準）：比較原片中哪些片段被果斷刪除（口吃、重複講解、幾秒以上的停頓、換手空檔、鏡頭遮擋等）。",
+            "你的任務是「精準反推這位剪輯師的個人剪輯標準與切分粒度」，並填寫為 5 個可套用於剪輯助手的結構化欄位：",
+            "1. `keep_criteria`（綠色保留標準）：比較原片中哪些片段被完整保留在成片裡（畫面構圖、關鍵特寫、核心示範、講解重點）。",
+            "2. `cut_criteria`（紅色可刪標準）：比較原片中哪些片段被果斷刪除（口吃、重複講解、幾秒以上的停頓、準備空檔、鏡頭遮擋等）。",
             "3. `review_criteria`（黃色待確認標準）：觀察哪些過渡或存疑區間（例如重複動作需人工調整節奏、角度欠佳等）適合留給剪輯師複查。",
-            "4. `pacing_notes`（節奏與額外規則）：切點習慣、語句緩衝或成片長度目標。",
-            "規範：全部使用簡明具體的台灣繁體中文，嚴禁出現任何英文程式欄位名，也不要寫死這支範例影片獨有的單一專題名稱。",
+            "4. `pacing_notes`（節奏與量化粒度規則）：務必寫出具體量化指標——例如平均單段長度（如 4～10 秒或 20～40 秒）、最小需切除的口吃／停頓門檻（如 ≥1.5 秒）、禁止將內部含口吃的長段籠統合併，以及成片時長目標。",
+            "5. `few_shot_examples`（風格切分示範，3～5 行）：依原片 vs. 成片的實際切分密度，寫出 4～5 行通用結構範例（格式：`- 0.0 ~ 2.0s → cut_stutter_repeat：...`），讓下游輕量模型能直接模仿相同切點粒度；範例須抽象化，不可寫死本片獨有的專題名稱。",
+            "規範：全部使用簡明具體的台灣繁體中文；前 4 個欄位嚴禁出現任何英文程式欄位名，僅 `few_shot_examples` 可使用標準標籤代碼（keep_key_technique / cut_stutter_repeat / review_uncertain）。",
         ]
         if user_notes.strip():
             prompt_lines.append(f"\n【剪輯師補充說明】\n{user_notes.strip()}")
@@ -300,9 +320,7 @@ def extract_style_from_pair(
             "response_schema": StyleExtractionOutput,
             "temperature": 0.25,
         }
-        if mode == "agentic":
-            config_kwargs["media_processing"] = types.MediaProcessing.AGENTIC
-        elif mode == "static_2fps_reasoning":
+        if mode == "static_2fps_reasoning":
             config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=2048)
         if service_tier == "flex":
             config_kwargs["service_tier"] = types.ServiceTier.FLEX
@@ -370,7 +388,7 @@ def extract_style_from_pair(
         cost_usd = estimate_cost_from_tokens(model, in_tok, out_tok, service_tier)
 
         record = StyleSampleRecord(
-            sample_id=f"sample_{datetime.now().strftime('%Y%m%d_%H%M%S')}",
+            sample_id=f"sample_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{int(time.time() * 1000) % 1000:03d}",
             created_at=datetime.now().isoformat(timespec="seconds"),
             raw_video_name=raw_p.name,
             final_video_name=final_p.name,
@@ -384,6 +402,7 @@ def extract_style_from_pair(
             cut_criteria=out.cut_criteria.strip(),
             review_criteria=out.review_criteria.strip(),
             pacing_notes=out.pacing_notes.strip(),
+            few_shot_examples=out.few_shot_examples.strip(),
             elapsed_sec=elapsed,
             token_usage=usage,
             estimated_cost_usd=cost_usd,
@@ -431,17 +450,19 @@ def merge_style_samples(
             f"- 綠色保留標準：{s.keep_criteria}\n"
             f"- 紅色可刪標準：{s.cut_criteria}\n"
             f"- 黃色待確認標準：{s.review_criteria}\n"
-            f"- 節奏與額外規則：{s.pacing_notes}"
+            f"- 節奏與量化規則：{s.pacing_notes}"
+            + (f"\n- 切分結構示範：\n{s.few_shot_examples}" if s.few_shot_examples.strip() else "")
         )
 
     merge_prompt = (
         "你是一位資深的剪輯風格指導。下方是從同一位剪輯師的多組「原片 vs. 成片」所萃取出的風格樣本。\n"
-        "請將多組樣本的共通規則合併去重、保留精準且可執行的判斷標準，分別產出 4 個簡潔清晰的結構化欄位：\n"
+        "請將多組樣本的共通規則合併去重、保留精準且可執行的量化判斷標準，分別產出 5 個結構化欄位：\n"
         "- `keep_criteria`（綠色保留標準）\n"
         "- `cut_criteria`（紅色可刪標準）\n"
         "- `review_criteria`（黃色待確認標準）\n"
-        "- `pacing_notes`（節奏與額外規則）\n"
-        "規範：使用台灣繁體中文自然語言，每格精簡扼要（1～3 句），嚴禁出現任何英文程式欄位名，且適用於未來同系列新影片。\n\n"
+        "- `pacing_notes`（節奏與量化粒度規則：保留平均段長、最小切除停頓秒數等具體數字）\n"
+        "- `few_shot_examples`（4～5 行通用風格切分示範，格式 `- 起始 ~ 結束s → 標籤：理由`，具體展現此風格的切分細度）\n"
+        "規範：使用台灣繁體中文，前 4 欄精簡扼要（1～3 句）且嚴禁出現英文程式欄位名，僅 `few_shot_examples` 使用標準標籤代碼，且適用於未來同系列新影片。\n\n"
         + "\n\n".join(blocks)
     )
 
@@ -469,6 +490,7 @@ def merge_style_samples(
                 cut_criteria=out.cut_criteria.strip(),
                 review_criteria=out.review_criteria.strip(),
                 pacing_notes=out.pacing_notes.strip(),
+                few_shot_examples=out.few_shot_examples.strip(),
             ),
             source_sample_ids=[s.sample_id for s in samples],
         )

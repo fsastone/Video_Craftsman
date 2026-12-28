@@ -18,7 +18,7 @@ build/
 workspace/
 
 # Local reference docs & personal future specs (keep out of repo)
-Gemini Developer API pricing.md
+Gemini Developer API pricing*.md
 SPEC_web.md
 
 # Media & output artifacts anywhere in repo

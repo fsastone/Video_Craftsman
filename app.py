@@ -17,6 +17,14 @@ from typing import Callable, Optional
 import pandas as pd
 import streamlit as st
 
+from core.batch_runner import (
+    clear_batch_state,
+    get_batch_state,
+    is_batch_running,
+    request_stop_batch,
+    should_use_background_batch,
+    start_gemini_batch_job,
+)
 from core.config import (
     AUDIO_DIR,
     DEFAULT_PROXY_BITRATE_MBPS,
@@ -60,6 +68,7 @@ from core.gemini_analyzer import (
     EditingCriteria,
     GeminiAnalyzerError,
     analyze_video,
+    compute_run_cost_usd,
     estimate_analysis_cost,
     list_analysis_run_files,
     load_analysis_run,
@@ -92,7 +101,13 @@ from core.whisper_engine import (
     srt_to_compact_text,
     transcribe_media,
 )
-from core.xml_exporter import EditSegment, export_premiere_xml
+from core.xml_exporter import (
+    AutoCutMode,
+    EditSegment,
+    analyze_audio_normalization,
+    export_premiere_xml,
+    short_model_tag,
+)
 
 ensure_workspace_dirs()
 
@@ -124,8 +139,9 @@ def _start_auto_exit_watchdog(grace_seconds: float = 6.0) -> None:
                 active = rt._session_mgr.num_active_sessions()
             except Exception:
                 continue
-            if active > 0:
-                ever_connected = True
+            if active > 0 or is_batch_running():
+                if active > 0:
+                    ever_connected = True
                 zero_since = None
             elif ever_connected:
                 if zero_since is None:
@@ -330,9 +346,9 @@ def _reveal_in_explorer(path: Path) -> None:
 def _canonical_stem(path: Path) -> str:
     """Normalize proxy/audio filename stem back to original video stem."""
     stem = path.stem
-    for suffix in ("_proxy_480p", "_proxy_720p", "_16k_mono"):
-        if stem.endswith(suffix):
-            return stem[: -len(suffix)]
+    stem = re.sub(r"_proxy(?:_\d+p)?$", "", stem, flags=re.IGNORECASE)
+    if stem.endswith("_16k_mono"):
+        stem = stem[: -len("_16k_mono")]
     return stem
 
 
@@ -397,26 +413,28 @@ def _load_persisted_transcript(
     return res, files, target_json
 
 
-def _load_persisted_analysis(
+def _list_persisted_analyses_for_proxy(
     selected_proxy: Optional[Path],
-) -> tuple[list[AnalysisRun], int, Optional[Path]]:
-    """Auto-load latest saved Gemini AnalysisRun from workspace/outputs (matches selected proxy or newest)."""
-    all_runs = list_analysis_run_files(OUTPUTS_DIR)
-    if not all_runs:
-        return [], 0, None
+) -> tuple[list[tuple[Path, AnalysisRun]], bool]:
+    """Return (saved AnalysisRuns, matched_current_proxy) newest first; fallback to all runs if none match."""
+    all_files = list_analysis_run_files(OUTPUTS_DIR)
+    if not all_files:
+        return [], False
 
-    matched: list[Path] = []
+    matched_files: list[Path] = []
     if selected_proxy is not None:
         stem = _canonical_stem(selected_proxy)
-        matched = [p for p in all_runs if p.name.startswith(f"{stem}_analysis_")]
+        matched_files = [p for p in all_files if p.name.startswith(f"{stem}_analysis_")]
 
-    pool = matched if matched else all_runs
-    newest = pool[0]
-    try:
-        run = load_analysis_run(newest)
-        return [run], len(pool), newest
-    except Exception:
-        return [], 0, None
+    is_exact = bool(matched_files)
+    pool = matched_files if is_exact else all_files
+    records: list[tuple[Path, AnalysisRun]] = []
+    for fpath in pool:
+        try:
+            records.append((fpath, load_analysis_run(fpath)))
+        except Exception:
+            continue
+    return records, is_exact
 
 
 def _render_file_action_row(
@@ -535,6 +553,14 @@ def _render_sidebar() -> dict[str, dict[str, object]]:
             [("🟢", "<strong>Gemini API</strong>")] if gem["ready"] else [("🟡", "<strong>Gemini API</strong>（未設定）")],
             tone="success" if gem["ready"] else "warning",
         )
+        if is_batch_running():
+            bg_st = get_batch_state()
+            done_n = bg_st.completed_count if bg_st else 0
+            tot_n = bg_st.total if bg_st else 0
+            _render_sidebar_status_box(
+                [("🔄", f"<strong>背景批次中</strong>（{done_n}/{tot_n}｜關頁不中斷）")],
+                tone="info",
+            )
 
         with st.expander("環境詳情", expanded=False):
             st.caption(f"FFmpeg：{ff.get('version') or '未偵測'}")
@@ -759,12 +785,12 @@ def _render_tab1_ffmpeg(env_status: dict[str, dict[str, object]]) -> None:
 
     tab1_workflow = st.radio(
         "作業模式",
-        options=["單一檔案（完整檢測＋自訂轉檔）", "多檔批次（一鍵壓 Proxy + WAV）"],
+        options=["單一檔案", "多檔批次"],
         horizontal=True,
         key="tab1_workflow_mode",
     )
 
-    if tab1_workflow == "多檔批次（一鍵壓 Proxy + WAV）":
+    if tab1_workflow == "多檔批次":
         st.subheader("1. 批次選取影片")
         batch_folder = _render_folder_picker_row(
             label="掃描資料夾路徑",
@@ -876,7 +902,7 @@ def _render_tab1_ffmpeg(env_status: dict[str, dict[str, object]]) -> None:
                 "Proxy 解析度",
                 options=["480p", "720p"],
                 index=0 if DEFAULT_PROXY_RESOLUTION == "480p" else 1,
-                help="480p 體積最小、上傳 Gemini 最快；若需更細緻的手部特寫可選 720p。",
+                help="480p 體積最小、上傳 Gemini 最快；若需保留更多畫面細節可選 720p。",
             )
         with col2:
             proxy_bitrate = st.slider(
@@ -1302,7 +1328,7 @@ def _render_glossary_manager() -> list[str]:
         return []
 
     st.caption(
-        f"📚 已收錄 **{len(current_terms)} 筆**（已自動去重｜Whisper 自動壓縮至 ≤180 token，本地校對逐批動態篩選 Top 15 相關詞）"
+        f"📚 已收錄 **{len(current_terms)} 筆**（Whisper 逐批動態篩選 Top 15 相關詞）"
     )
     with st.expander(f"🏷️ 檢視／搜尋／移除詞彙（共 {len(current_terms)} 筆）", expanded=(len(current_terms) <= 25)):
         s_col, d_col = st.columns([3.8, 1.3], vertical_alignment="bottom")
@@ -1643,7 +1669,7 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
     with oll_col2:
         enable_ollama = st.checkbox(
             "轉錄後自動執行字幕校對",
-            value=False,
+            value=bool(oll_ready and has_local_models),
             disabled=not (oll_ready and has_local_models),
             key="tab2_enable_ollama",
         )
@@ -2108,7 +2134,7 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
         if len(variant_keys) >= 1:
             view_mode = st.radio(
                 "檢視模式",
-                options=["📊 時間軸同步對照（統一滾動）", "📄 純文字 SRT"],
+                options=["📊 時間軸同步對照", "📄 純文字 SRT"],
                 horizontal=True,
                 label_visibility="collapsed",
                 key="tab2_preview_view_mode",
@@ -2177,15 +2203,43 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
 
 
 def _guess_original_video_for_proxy(proxy_path: Path) -> str:
-    """Try to match a proxy file back to its original high-res video in workspace/samples."""
-    stem = proxy_path.stem
-    for suffix in ("_proxy_480p", "_proxy_720p"):
-        if stem.endswith(suffix):
-            stem = stem[: -len(suffix)]
-            break
-    for sample in list_video_files(SAMPLES_DIR):
-        if sample.stem == stem:
-            return str(sample.resolve())
+    """Match a proxy file back to its original high-res video (samples/ recursively + known session folders)."""
+    target_stem = _canonical_stem(proxy_path).lower()
+    proxy_resolved = proxy_path.resolve()
+
+    # 1. Search workspace/samples recursively first
+    if SAMPLES_DIR.is_dir():
+        for cand in SAMPLES_DIR.rglob("*"):
+            if (
+                cand.is_file()
+                and cand.suffix.lower() in VIDEO_EXTENSIONS
+                and cand.stem.lower() == target_stem
+            ):
+                return str(cand.resolve())
+
+    # 2. Fallback: check any external source folders referenced in current session
+    extra_dirs: list[Path] = []
+    for key in ("tab1_batch_dir", "tab2_batch_dir", "style_raw_ext_dir", "style_batch_raw_dir"):
+        val = str(st.session_state.get(key, "") or "").strip()
+        if val:
+            d = clean_user_path(val)
+            if d.is_dir():
+                extra_dirs.append(d)
+    prev_orig = str(st.session_state.get("tab3_orig_video_path", "") or "").strip()
+    if prev_orig:
+        p_parent = clean_user_path(prev_orig).parent
+        if p_parent.is_dir():
+            extra_dirs.append(p_parent)
+
+    seen_dirs: set[str] = set()
+    for folder in extra_dirs:
+        f_key = str(folder.resolve())
+        if f_key in seen_dirs:
+            continue
+        seen_dirs.add(f_key)
+        for cand in list_video_files(folder):
+            if cand.resolve() != proxy_resolved and cand.stem.lower() == target_stem:
+                return str(cand.resolve())
     return ""
 
 
@@ -2322,6 +2376,88 @@ def _guess_subtitle_for_proxy(
     return proofread[0] if proofread else matched[0]
 
 
+def _is_final_video_stem(path: Path) -> bool:
+    """Return True if a video's canonical stem carries a conventional final-edit marker (e.g. `_F`, `_final`)."""
+    stem_l = _canonical_stem(path).lower()
+    return any(
+        stem_l.endswith(f"_{m}") or stem_l.endswith(f"-{m}")
+        for m in _FINAL_SUFFIX_MARKERS
+    )
+
+
+def _auto_pair_raw_and_final_videos(
+    raw_cands: list[Path],
+    fin_cands: list[Path],
+    same_folder: bool,
+) -> list[dict[str, object]]:
+    """Auto-pair Raw and Final videos for batch Style Distillation without duplicate/reverse matches."""
+    if same_folder:
+        raw_pool = sorted([p for p in raw_cands if not _is_final_video_stem(p)], key=lambda p: p.name.lower())
+        remaining_finals = sorted([p for p in fin_cands if _is_final_video_stem(p)], key=lambda p: p.name.lower())
+    else:
+        raw_pool = sorted(list(raw_cands), key=lambda p: p.name.lower())
+        remaining_finals = sorted(list(fin_cands), key=lambda p: p.name.lower())
+
+    pairs: list[dict[str, object]] = []
+    for raw_p in raw_pool:
+        if not remaining_finals:
+            break
+        matched_fin = _guess_final_video_for_raw(raw_p, remaining_finals)
+        if matched_fin is None:
+            continue
+        remaining_finals = [p for p in remaining_finals if p != matched_fin]
+        raw_srt = _guess_subtitle_for_proxy(raw_p)
+        fin_srt = _guess_subtitle_for_proxy(matched_fin)
+        pairs.append(
+            {
+                "raw_video": raw_p,
+                "final_video": matched_fin,
+                "raw_srt": raw_srt,
+                "final_srt": fin_srt,
+            }
+        )
+    return pairs
+
+
+def _pair_has_existing_sample(
+    raw_p: Path,
+    fin_p: Path,
+    samples: list[StyleSampleRecord],
+) -> bool:
+    """Check whether a (Raw, Final) pair already exists in persisted Stage-A style samples."""
+    r_name, f_name = raw_p.name, fin_p.name
+    r_stem, f_stem = _canonical_stem(raw_p), _canonical_stem(fin_p)
+    for s in samples:
+        if s.raw_video_name == r_name and s.final_video_name == f_name:
+            return True
+        if _canonical_stem(Path(s.raw_video_name)) == r_stem and _canonical_stem(Path(s.final_video_name)) == f_stem:
+            return True
+    return False
+
+
+@st.dialog("已有部分風格萃取紀錄")
+def _batch_style_confirm_dialog(existing_count: int, total_count: int) -> None:
+    st.write(
+        f"配對到的 **{total_count}** 組影片中，已有 **{existing_count}** 組完成過風格萃取，請選擇處理方式："
+    )
+    new_count = total_count - existing_count
+    c1, c2, c3 = st.columns(3)
+    if c1.button(
+        "僅萃取新配對",
+        type="primary",
+        use_container_width=True,
+        disabled=new_count == 0,
+        key="dlg_bstyle_new_only",
+    ):
+        st.session_state["_batch_style_action"] = "new_only"
+        st.rerun()
+    if c2.button("全部萃取", use_container_width=True, key="dlg_bstyle_all"):
+        st.session_state["_batch_style_action"] = "all"
+        st.rerun()
+    if c3.button("取消", use_container_width=True, key="dlg_bstyle_cancel"):
+        st.rerun()
+
+
 def _guess_final_video_for_raw(raw_video: Path, candidates: list[Path]) -> Optional[Path]:
     """Smartly match a raw video to its corresponding edited final video (supports `_F`, `_final`, prefix & fuzzy)."""
     raw_resolved = raw_video.resolve()
@@ -2381,6 +2517,7 @@ def _render_cost_estimate_box(
     configs: list[tuple[str, str]],
     service_tier: str,
     transcript_chars: int = 0,
+    thinking_level: str = "default",
 ) -> None:
     """Display pre-call token and USD/TWD cost estimation card right above the API execute button."""
     if not durations_sec or not configs:
@@ -2388,7 +2525,8 @@ def _render_cost_estimate_box(
 
     total_in_low = 0
     total_in_high = 0
-    total_out = 0
+    total_out_low = 0
+    total_out_high = 0
     total_std_mid = 0.0
     total_eff_low = 0.0
     total_eff_high = 0.0
@@ -2402,10 +2540,12 @@ def _render_cost_estimate_box(
             mode=mode_name,  # type: ignore[arg-type]
             service_tier=service_tier,  # type: ignore[arg-type]
             transcript_chars=transcript_chars,
+            thinking_level=thinking_level,  # type: ignore[arg-type]
         )
         total_in_low += int(est["input_tokens_low"])
         total_in_high += int(est["input_tokens_high"])
-        total_out += int(est["output_tokens_est"])
+        total_out_low += int(est.get("output_tokens_low", est["output_tokens_est"]))
+        total_out_high += int(est.get("output_tokens_high", est["output_tokens_est"]))
         total_std_mid += float(est["standard_usd_mid"])
         total_eff_low += float(est["effective_usd_low"])
         total_eff_high += float(est["effective_usd_high"])
@@ -2416,27 +2556,27 @@ def _render_cost_estimate_box(
 
     total_min = sum(durations_sec) / 60.0
     tier_badge = "Flex 半價模式（-50%）" if service_tier == "flex" else "Standard 即時模式"
+    twd_low = total_eff_low * USD_TO_TWD
+    twd_high = total_eff_high * USD_TO_TWD
+    twd_mid = total_eff_mid * USD_TO_TWD
+    twd_saved = (total_std_mid - total_eff_mid) * USD_TO_TWD
 
     with st.container(border=True):
         st.markdown(
             f"**💰 呼叫前 Token 與花費預估**（共 **{len(durations_sec)}** 支影片、總長 **{total_min:.1f} 分鐘**｜{tier_badge}）"
         )
-        c1, c2, c3, c4 = st.columns(4)
+        c1, c2, c3 = st.columns(3)
         c1.metric("預估輸入 Tokens", f"{total_in_low:,} ~ {total_in_high:,}")
-        c2.metric("預估輸出 Tokens", f"~{total_out:,}")
+        c2.metric("預估輸出（含思考）", f"{total_out_low:,} ~ {total_out_high:,}")
         c3.metric(
-            "預估花費 (USD)",
-            f"${total_eff_mid:.4f}",
-            delta=f"省 ${total_std_mid - total_eff_mid:.4f}" if service_tier == "flex" else None,
-            delta_color="normal",
-        )
-        c4.metric(
-            "約合台幣 (TWD)",
-            f"NT${total_eff_mid * USD_TO_TWD:.2f}",
-            help=f"區間約 NT${total_eff_low * USD_TO_TWD:.2f} ~ NT${total_eff_high * USD_TO_TWD:.2f}（匯率 {USD_TO_TWD}）",
+            "預估花費 (NT$)",
+            f"NT${twd_mid:.2f}",
+            delta=f"省 NT${twd_saved:.2f}" if service_tier == "flex" else f"區間 NT${twd_low:.2f} ~ {twd_high:.2f}",
+            delta_color="normal" if service_tier == "flex" else "off",
+            help=f"約 ${total_eff_mid:.4f} USD（匯率 {USD_TO_TWD}；實際用量會依影片動作密度與思考輪數浮動）",
         )
         if notes:
-            st.caption("計費說明：" + " ｜ ".join(dict.fromkeys(notes)) + "（若在免費額度內則實際為 $0）")
+            st.caption("計費說明：" + " ｜ ".join(dict.fromkeys(notes)) + "（若在免費額度內則實際為 NT$0）")
 
 
 def _render_analysis_run_card(
@@ -2450,7 +2590,8 @@ def _render_analysis_run_card(
     cut_n, cut_s = stats["cut_stutter_repeat"]
     rev_n, rev_s = stats["review_uncertain"]
     total_tok = run.token_usage.get("total_token_count", 0)
-    cost_str = f"${run.estimated_cost_usd:.4f}" if run.estimated_cost_usd else "$0.0000"
+    est_cost = compute_run_cost_usd(run)
+    cost_str = f"NT${est_cost * USD_TO_TWD:.2f}" if est_cost else "NT$0.00"
 
     if compact_ab:
         perf_html = (
@@ -2519,14 +2660,21 @@ def _render_analysis_run_card(
         st.warning("此分析結果未回傳任何片段。")
 
     # Direct Premiere Pro XML export section
-    ex_col1, ex_col2 = st.columns([1.6, 1.2], vertical_alignment="center")
+    cut_option_map: dict[str, AutoCutMode] = {
+        "無": "none",
+        "🟢 僅保留": "green",
+        "🟢+🟡": "green_yellow",
+    }
+    ex_col1, ex_col2 = st.columns([1.7, 1.1], vertical_alignment="bottom")
     with ex_col1:
-        include_auto_cut = st.checkbox(
-            "附帶綠色保留片段粗剪軌",
-            value=False,
-            help="額外建立第二條粗剪 Sequence，僅串接綠色核心保留片段供快速對照。",
-            key=f"{key_prefix}_auto_cut",
+        cut_choice = st.segmented_control(
+            "粗剪軌",
+            options=["無", "🟢 僅保留", "🟢+🟡"],
+            default="無",
+            help="無：僅匯出原片標記軌｜🟢 僅保留：串接綠色重點｜🟢+🟡：串接綠色＋黃色待確認",
+            key=f"{key_prefix}_cut_mode",
         )
+        auto_cut_mode: AutoCutMode = cut_option_map.get(str(cut_choice or "無"), "none")
     with ex_col2:
         do_export = st.button(
             "🎬 匯出 Premiere XML",
@@ -2534,19 +2682,37 @@ def _render_analysis_run_card(
             use_container_width=True,
             key=f"{key_prefix}_export_xml",
         )
+    norm_audio = st.checkbox(
+        "🔊 自動音量正規化（-16 LUFS＋防爆音壓峰）",
+        value=True,
+        help="以 EBU R128 計算人聲增益，並針對零星爆音自動加入壓峰關鍵幀（-1.5 dBFS 上限），避免單點爆音限制整體音量。",
+        key=f"{key_prefix}_norm_audio",
+    )
 
     xml_state_key = f"exported_xml_{key_prefix}"
+    xml_meta_key = f"exported_xml_meta_{key_prefix}"
     if do_export:
         try:
-            stem = Path(run.original_video_path).stem
-            out_xml = OUTPUTS_DIR / f"{stem}_{run.run_id}.xml"
-            xml_path = export_premiere_xml(
-                original_video_path=run.original_video_path,
-                segments=run.segments,
-                output_path=out_xml,
-                include_auto_cut_sequence=include_auto_cut,
-            )
+            with st.spinner("正在計算音量正規化並產生 XML..." if norm_audio else "正在產生 XML..."):
+                norm_plan = (
+                    analyze_audio_normalization(run.original_video_path)
+                    if norm_audio
+                    else None
+                )
+                stem = Path(run.original_video_path).stem
+                out_xml = OUTPUTS_DIR / f"{stem}_{run.run_id}.xml"
+                xml_path = export_premiere_xml(
+                    original_video_path=run.original_video_path,
+                    segments=run.segments,
+                    output_path=out_xml,
+                    auto_cut_mode=auto_cut_mode,
+                    model_name=run.model,
+                    audio_norm_plan=norm_plan,
+                )
             st.session_state[xml_state_key] = xml_path
+            st.session_state[xml_meta_key] = norm_plan.summary_text if norm_plan else ""
+            if norm_plan:
+                st.toast(f"XML 匯出完成｜音量 {norm_plan.summary_text}", icon="🎬")
         except Exception as exc:
             st.error(f"XML 匯出失敗：{exc}")
 
@@ -2561,12 +2727,175 @@ def _render_analysis_run_card(
                 exported_xml = cand_xml
                 break
     if exported_xml and exported_xml.exists():
+        norm_meta = str(st.session_state.get(xml_meta_key, "") or "")
+        size_str = _format_size(exported_xml.stat().st_size)
+        row_meta = f"{size_str}｜🔊 {norm_meta}" if norm_meta else size_str
         _render_file_action_row(
             "Premiere XML",
             exported_xml,
-            _format_size(exported_xml.stat().st_size),
+            row_meta,
             key=f"{key_prefix}_xml_open",
         )
+
+
+def _get_existing_analysis_models_for_video(
+    orig_or_proxy_path: str | Path,
+) -> list[tuple[str, str]]:
+    """Return distinct (model, mode) pairs that already have saved analysis JSON for this video."""
+    stem = _canonical_stem(Path(orig_or_proxy_path))
+    found: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for fpath in list_analysis_run_files(OUTPUTS_DIR):
+        if not fpath.name.startswith(f"{stem}_analysis_"):
+            continue
+        try:
+            r = load_analysis_run(fpath)
+            pair = (r.model, r.mode)
+            if pair not in seen:
+                seen.add(pair)
+                found.append(pair)
+        except Exception:
+            continue
+    return found
+
+
+def _has_existing_analysis_for_item(orig_path: str, model: str, mode: str) -> bool:
+    """Return True if workspace/outputs already has an analysis JSON for (stem, model, mode)."""
+    return (model, mode) in _get_existing_analysis_models_for_video(orig_path)
+
+
+@st.dialog("⚠️ 確認啟動批次分析")
+def _batch_gemini_confirm_dialog(
+    model_name: str,
+    mode_name: str,
+    service_tier: str,
+    use_background: bool,
+    existing_count: int,
+    total_count: int,
+    total_min: float,
+    all_twd_mid: float,
+    all_twd_low: float,
+    all_twd_high: float,
+    new_twd_mid: float,
+    max_concurrency: int = 1,
+) -> None:
+    del all_twd_low, all_twd_high
+    tier_lbl = "Flex" if service_tier == "flex" else "Standard"
+    eff_conc = max(1, min(int(max_concurrency), total_count))
+    exec_lbl = (
+        f"背景執行（{eff_conc} 路並行）"
+        if (use_background and eff_conc > 1)
+        else ("背景執行" if use_background else "前台執行")
+    )
+    new_count = total_count - existing_count
+
+    st.warning("此操作將呼叫付費 Gemini API，送出後即開始計費，請確認以下資訊：")
+    st.markdown(
+        f"- **執行方式**：{exec_lbl}\n"
+        f"- **模型與計費**：`{model_name}` ｜ `{mode_name}` ｜ **{tier_lbl}**\n"
+        f"- **影片數量**：共 **{total_count}** 支（{total_min:.1f} 分）"
+        + (f"｜新 {new_count}／舊 {existing_count}" if existing_count > 0 else "")
+        + f"\n- **預估花費**：約 **NT${all_twd_mid:.2f}**"
+        + (f"（僅新影片約 **NT${new_twd_mid:.2f}**）" if (existing_count > 0 and new_count > 0) else "")
+    )
+
+    if existing_count > 0:
+        c1, c2, c3 = st.columns(3)
+        if c1.button(
+            "僅分析新影片",
+            type="primary",
+            use_container_width=True,
+            disabled=new_count == 0,
+            key="dlg_bgem_new_only",
+        ):
+            st.session_state["_batch_gem_action"] = "new_only"
+            st.rerun()
+        if c2.button("全部重跑", use_container_width=True, key="dlg_bgem_all"):
+            st.session_state["_batch_gem_action"] = "all"
+            st.rerun()
+        if c3.button("取消", use_container_width=True, key="dlg_bgem_cancel"):
+            st.rerun()
+    else:
+        c1, c2 = st.columns(2)
+        if c1.button("確認", type="primary", use_container_width=True, key="dlg_bgem_confirm_bg"):
+            st.session_state["_batch_gem_action"] = "all"
+            st.rerun()
+        if c2.button("取消", use_container_width=True, key="dlg_bgem_cancel"):
+            st.rerun()
+
+
+def _render_batch_job_table(state) -> None:
+    status_icons = {
+        "pending": "⏳ 等待",
+        "running": "🔄 分析中",
+        "done": "✅ 完成",
+        "error": "❌ 失敗",
+        "skipped": "⏭️ 略過",
+    }
+    now_dt = datetime.now()
+    rows = []
+    for it in state.items:
+        st_lbl = status_icons.get(it.status, it.status)
+        if it.status == "running" and getattr(it, "started_at", ""):
+            try:
+                el_s = max(0, int((now_dt - datetime.fromisoformat(it.started_at)).total_seconds()))
+                em, es = divmod(el_s, 60)
+                st_lbl = f"🔄 {em:02d}:{es:02d}"
+            except Exception:
+                pass
+        rows.append(
+            {
+                "影片": it.video_name,
+                "狀態": st_lbl,
+                "說明": it.message,
+                "標記數": str(it.segments_count) if it.status == "done" else "-",
+                "Tokens": f"{it.tokens:,}" if it.tokens else "-",
+                "花費": f"NT${it.cost_twd:.2f}" if it.status == "done" else "-",
+                "輸出 XML": it.xml_name,
+            }
+        )
+    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+
+@st.fragment(run_every="2s")
+def _render_live_batch_monitor() -> None:
+    state = get_batch_state()
+    if state is None:
+        return
+    if state.status != "running":
+        st.rerun(scope="app")
+        return
+
+    tier_lbl = "Flex" if state.service_tier == "flex" else "Standard"
+    conc_lbl = f"｜{state.max_concurrency} 路並行" if state.max_concurrency > 1 else ""
+    with st.container(border=True):
+        hc1, hc2 = st.columns([3.2, 1.1], vertical_alignment="center")
+        hc1.markdown(
+            f"**🔄 背景批次分析執行中**（`{state.model}`｜`{state.mode}`｜{tier_lbl}{conc_lbl}｜"
+            f"已完成 **{state.completed_count}/{state.total}** 支）"
+        )
+        if hc2.button(
+            "⏹️ 停止剩餘排程",
+            disabled=state.stop_requested,
+            use_container_width=True,
+            help="等待目前進行中的影片完成存檔後即停止，未開始的自動略過。",
+            key="tab3_bg_stop_btn",
+        ):
+            request_stop_batch()
+            st.rerun()
+        st.caption("🛡️ 伺服器背景執行中（已鎖定自動關機與系統休眠），可安心切換分頁、重整或關閉視窗後再回來查看。")
+        st.progress(min(max(state.overall_progress, 0.0), 1.0))
+        elapsed_suffix = ""
+        if state.started_at:
+            try:
+                el_s = max(0, int((datetime.now() - datetime.fromisoformat(state.started_at)).total_seconds()))
+                em, es = divmod(el_s, 60)
+                flex_hint = "｜Flex 雲端排程期間無即時百分比" if state.service_tier == "flex" else ""
+                elapsed_suffix = f"（總耗時 {em:02d}:{es:02d}{flex_hint}）"
+            except Exception:
+                pass
+        st.info((state.current_message or "執行中...") + elapsed_suffix)
+        _render_batch_job_table(state)
 
 
 def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
@@ -2585,7 +2914,7 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
 
     tab3_workflow = st.radio(
         "作業模式",
-        options=["單一影片（支援 A/B 對照）", "多檔批次分析（適合搭 Flex 半價模式）"],
+        options=["單一影片", "多檔批次"],
         horizontal=True,
         key="tab3_workflow_mode",
     )
@@ -2597,7 +2926,7 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
     transcript_text = ""
     batch_items: list[tuple[Path, str, Optional[Path]]] = []
 
-    if tab3_workflow == "單一影片（支援 A/B 對照）":
+    if tab3_workflow == "單一影片":
         st.subheader("1. 選取代理影片與原片絕對路徑")
         col_proxy, col_orig = st.columns(2)
         with col_proxy:
@@ -2616,11 +2945,39 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
                     if cand.is_file():
                         selected_proxy = cand.resolve()
 
+        srt_files = sorted(
+            OUTPUTS_DIR.glob("*.srt"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        tr_options = ["（不附加逐字稿）"] + [str(p) for p in srt_files]
+
+        proxy_sig = str(selected_proxy.resolve()) if selected_proxy else ""
         guessed_orig = _guess_original_video_for_proxy(selected_proxy) if selected_proxy else ""
+        default_tr = _guess_subtitle_for_proxy(selected_proxy) if selected_proxy else None
+        if st.session_state.get("_tab3_last_proxy_sig") != proxy_sig:
+            st.session_state["_tab3_last_proxy_sig"] = proxy_sig
+            st.session_state["tab3_orig_video_path"] = guessed_orig
+            st.session_state["tab3_transcript_select"] = (
+                str(default_tr) if (default_tr and str(default_tr) in tr_options) else tr_options[0]
+            )
+        elif st.session_state.get("tab3_transcript_select") not in tr_options:
+            st.session_state["tab3_transcript_select"] = (
+                str(default_tr) if (default_tr and str(default_tr) in tr_options) else tr_options[0]
+            )
+
+        is_auto_orig = bool(
+            guessed_orig
+            and str(st.session_state.get("tab3_orig_video_path", "")).strip() == guessed_orig
+        )
+        orig_label = (
+            "對應的本機原始高畫質影片絕對路徑　✨ 已自動配對"
+            if is_auto_orig
+            else "對應的本機原始高畫質影片絕對路徑（寫入 Premiere XML 用）"
+        )
         with col_orig:
             orig_path_str = st.text_input(
-                "對應的本機原始高畫質影片絕對路徑（寫入 Premiere XML 用）",
-                value=guessed_orig,
+                orig_label,
                 placeholder=r"例如：D:\Video_Craftsman\workspace\samples\lesson.mp4",
                 key="tab3_orig_video_path",
             )
@@ -2638,17 +2995,9 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
             f'<span class="vc-help-dot" title="{criteria_tip}">ⓘ</span></div>',
             unsafe_allow_html=True,
         )
-        srt_files = sorted(
-            OUTPUTS_DIR.glob("*.srt"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        default_tr = _guess_subtitle_for_proxy(selected_proxy) if selected_proxy else None
-        tr_options = ["（不附加逐字稿）"] + [str(p) for p in srt_files]
-        default_tr_idx = tr_options.index(str(default_tr)) if (default_tr and str(default_tr) in tr_options) else 0
 
         # Pre-check format of currently selected subtitle so any error badge renders right beside title
-        cur_tr_key = st.session_state.get("tab3_transcript_select", tr_options[default_tr_idx])
+        cur_tr_key = st.session_state.get("tab3_transcript_select", tr_options[0])
         tr_format_error = False
         if isinstance(cur_tr_key, str) and not cur_tr_key.startswith("（") and Path(cur_tr_key).is_file():
             preview_txt = Path(cur_tr_key).read_text(encoding="utf-8", errors="replace")
@@ -2658,7 +3007,6 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
         transcript_choice = st.selectbox(
             tr_label,
             options=tr_options,
-            index=default_tr_idx,
             format_func=lambda x: x if x.startswith("（") else Path(x).name,
             key="tab3_transcript_select",
         )
@@ -2678,16 +3026,31 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
                 format_func=lambda p: f"{p.name} ({_format_size(p.stat().st_size)})",
                 key="tab3_batch_proxies",
             )
-            auto_attach_tr = st.checkbox("自動附加同前綴的模組 2 字幕檔 .srt（若有）", value=True, key="tab3_batch_tr")
+            auto_attach_tr = st.checkbox("自動附加對應字幕 .srt", value=True, key="tab3_batch_tr")
+            cur_sel_model = str(st.session_state.get("tab3_model_a", GEMINI_MODEL_OPTIONS[0]))
+            cur_sel_mode = str(st.session_state.get("tab3_mode_a", "agentic"))
             preview_rows = []
             for pp in chosen_proxies:
                 orig_match = _guess_original_video_for_proxy(pp) or str(pp)
                 tr_match = _guess_subtitle_for_proxy(pp) if auto_attach_tr else None
                 batch_items.append((pp, orig_match, tr_match))
+
+                prev_models = _get_existing_analysis_models_for_video(orig_match)
+                if not prev_models:
+                    exec_status = "🆕 尚未分析"
+                else:
+                    tags = list(dict.fromkeys(short_model_tag(m) for m, _ in prev_models))
+                    tag_str = "、".join(tags)
+                    if (cur_sel_model, cur_sel_mode) in prev_models:
+                        exec_status = f"✅ 已分析（{tag_str}）"
+                    else:
+                        exec_status = f"📝 其他（{tag_str}）"
+
                 preview_rows.append({
                     "代理影片": pp.name,
                     "配對原片": Path(orig_match).name,
                     "配對字幕": tr_match.name if tr_match else "（無）",
+                    "執行狀況": exec_status,
                 })
             if preview_rows:
                 st.dataframe(pd.DataFrame(preview_rows), use_container_width=True, hide_index=True)
@@ -2711,7 +3074,9 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
     model_b = GEMINI_MODEL_OPTIONS[1]
     mode_b = "static_1fps"
     auto_export_xml = True
-    batch_auto_cut = False
+    batch_cut_mode: AutoCutMode = "none"
+    batch_norm_audio = True
+    batch_concurrency = 3
 
     a_col1, a_col2, a_col3 = st.columns([1.3, 1.5, 1.2], vertical_alignment="bottom")
     with a_col1:
@@ -2767,12 +3132,37 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
                     key="tab3_mode_b",
                 )
     else:
-        batch_auto_cut = st.checkbox(
-            "附帶綠色保留片段粗剪軌",
-            value=False,
-            disabled=not auto_export_xml,
-            key="tab3_batch_autocut",
-        )
+        bx1, bx2, bx3 = st.columns([1.3, 0.9, 1.5], vertical_alignment="bottom")
+        with bx1:
+            b_cut_choice = st.segmented_control(
+                "粗剪軌",
+                options=["無", "🟢 僅保留", "🟢+🟡"],
+                default="無",
+                disabled=not auto_export_xml,
+                key="tab3_batch_cut_mode",
+            )
+            batch_cut_mode = {
+                "無": "none",
+                "🟢 僅保留": "green",
+                "🟢+🟡": "green_yellow",
+            }.get(str(b_cut_choice or "無"), "none")  # type: ignore[assignment]
+        with bx2:
+            batch_concurrency = st.slider(
+                "背景並行數（支）",
+                min_value=1,
+                max_value=5,
+                value=3,
+                step=1,
+                help="Flex 模式推薦 3 支同時排隊，總等待時間可縮短約 3 倍且不增加 Token 費用。",
+                key="tab3_batch_concurrency",
+            )
+        with bx3:
+            batch_norm_audio = st.checkbox(
+                "🔊 自動音量正規化（-16 LUFS＋防爆音壓峰）",
+                value=True,
+                disabled=not auto_export_xml,
+                key="tab3_batch_norm_audio",
+            )
 
     # Live pre-call Token & Cost estimation card
     if tab3_workflow.startswith("單一") and selected_proxy:
@@ -2813,7 +3203,8 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
                         transcript_text=transcript_text,
                         progress_callback=_gem_progress,
                     )
-                    st.session_state["last_analysis_runs"] = runs
+                    st.session_state["tab3_ab_just_ran"] = runs
+                    st.session_state["tab3_ab_just_ran_sig"] = f"{proxy_sig}::{model_a}"
                     status_box.success("A/B 雙組分析完成並已儲存 JSON！可於下方檢視或切換至「A/B 分析與風格萃取」並列比對。")
                 else:
                     run = analyze_video(
@@ -2827,92 +3218,268 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
                         progress_callback=_gem_progress,
                     )
                     saved_json = save_analysis_run(run)
-                    st.session_state["last_analysis_runs"] = [run]
+                    st.session_state.pop("tab3_ab_just_ran", None)
+                    st.session_state["tab3_history_select"] = str(saved_json)
+                    st.session_state["_tab3_result_sync_sig"] = f"{proxy_sig}::{model_a}"
                     status_box.success(f"分析完成！結果已儲存至 `{saved_json.name}`")
             except (GeminiAnalyzerError, FileNotFoundError, Exception) as exc:
                 status_box.error(f"分析失敗：{exc}")
 
-        last_runs: list[AnalysisRun] = st.session_state.get("last_analysis_runs", [])
-        restored_gem_caption: Optional[str] = None
-        if not last_runs:
-            persisted_runs, total_hist, newest_path = _load_persisted_analysis(selected_proxy)
-            if persisted_runs and newest_path is not None:
-                last_runs = persisted_runs
-                ts = datetime.fromtimestamp(newest_path.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
-                restored_gem_caption = f"📌 已載入上次分析紀錄（{ts}｜共 {total_hist} 份）"
+        result_sync_sig = f"{proxy_sig}::{model_a}"
+        ab_runs: Optional[list[AnalysisRun]] = None
+        if st.session_state.get("tab3_ab_just_ran") and st.session_state.get("tab3_ab_just_ran_sig") == result_sync_sig:
+            ab_runs = st.session_state["tab3_ab_just_ran"]
+        else:
+            st.session_state.pop("tab3_ab_just_ran", None)
 
-        if last_runs:
+        persisted_items, matched_this_proxy = _list_persisted_analyses_for_proxy(selected_proxy)
+        if ab_runs:
             st.divider()
             st.subheader("4. 最新分析結果")
-            if restored_gem_caption:
-                st.caption(restored_gem_caption)
-            for idx, run in enumerate(last_runs):
+            for idx, run in enumerate(ab_runs):
                 run_title = f"方案 {chr(65 + idx)}：<code>{html.escape(run.model)}</code>｜<code>{html.escape(run.mode)}</code>"
-                _render_analysis_run_card(run, key_prefix=f"tab3_run_{idx}", title=run_title, compact_ab=False)
+                _render_analysis_run_card(run, key_prefix=f"tab3_run_{run.run_id}", title=run_title, compact_ab=False)
+        elif persisted_items:
+            st.divider()
+            path_to_run = {str(p): r for p, r in persisted_items}
+            opt_paths = [str(p) for p, _ in persisted_items]
+
+            # Auto-switch displayed history record whenever proxy or selected model changes
+            model_matched = [str(p) for p, r in persisted_items if r.model == model_a]
+            if st.session_state.get("_tab3_result_sync_sig") != result_sync_sig:
+                st.session_state["_tab3_result_sync_sig"] = result_sync_sig
+                st.session_state["tab3_history_select"] = model_matched[0] if model_matched else opt_paths[0]
+            elif st.session_state.get("tab3_history_select") not in path_to_run:
+                st.session_state["tab3_history_select"] = model_matched[0] if model_matched else opt_paths[0]
+
+            hdr_col1, hdr_col2 = st.columns([1.4, 2.2], vertical_alignment="center")
+            with hdr_col1:
+                st.subheader("4. 最新分析結果")
+            with hdr_col2:
+                if len(opt_paths) > 1:
+                    def _fmt_hist(p_str: str) -> str:
+                        p_obj = Path(p_str)
+                        r_obj = path_to_run[p_str]
+                        ts_s = datetime.fromtimestamp(p_obj.stat().st_mtime).strftime("%m-%d %H:%M")
+                        prefix = "" if matched_this_proxy else f"{Path(r_obj.original_video_path).stem}｜"
+                        return f"{prefix}{short_model_tag(r_obj.model)}｜{r_obj.mode}｜{ts_s}（{len(r_obj.segments)} 段）"
+
+                    chosen_hist_path = st.selectbox(
+                        "切換歷史紀錄",
+                        options=opt_paths,
+                        format_func=_fmt_hist,
+                        label_visibility="collapsed",
+                        key="tab3_history_select",
+                    )
+                else:
+                    chosen_hist_path = opt_paths[0]
+
+            active_run = path_to_run[chosen_hist_path]
+            active_path = Path(chosen_hist_path)
+            ts = datetime.fromtimestamp(active_path.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+            if not matched_this_proxy:
+                st.caption(
+                    f"📌 目前所選影片尚無分析紀錄，下方顯示 `{Path(active_run.original_video_path).name}` 的歷史紀錄（{ts}）"
+                )
+            elif not model_matched and active_run.model != model_a:
+                st.caption(
+                    f"📌 此影片尚無 `{model_a}` 的分析紀錄，目前顯示 `{active_run.model}`（{ts}｜共 {len(opt_paths)} 份）"
+                )
+            else:
+                st.caption(f"📌 分析紀錄：{ts}（共 {len(opt_paths)} 份，切換上方模型或右側選單可即時對照）")
+
+            run_title = f"<code>{html.escape(active_run.model)}</code>｜<code>{html.escape(active_run.mode)}</code>"
+            _render_analysis_run_card(
+                active_run,
+                key_prefix=f"tab3_run_{active_run.run_id}",
+                title=run_title,
+                compact_ab=False,
+            )
     else:
-        can_batch = bool(gem_ready and len(batch_items) > 0)
+        bg_running = is_batch_running()
+        total_batch_sec = sum(durs) if batch_items else 0.0
+        will_use_bg = should_use_background_batch(service_tier, len(batch_items), total_batch_sec)
+        if batch_items and will_use_bg:
+            reason_txt = (
+                "Flex 模式一律背景執行"
+                if service_tier == "flex"
+                else f"超過 3 支或總長超過 10 分鐘（目前 {len(batch_items)} 支／{total_batch_sec / 60:.1f} 分）"
+            )
+            st.caption(
+                f"🛡️ 本次將自動啟用**背景執行模式**（{reason_txt}｜防重整／切頁／誤關中斷、防系統休眠、斷網自動重試）"
+            )
+
+        can_batch = bool(gem_ready and len(batch_items) > 0 and not bg_running)
         run_batch_gem = st.button(
-            f"🤖 開始批次 Gemini 分析（{len(batch_items)} 支影片" + ("｜Flex 半價" if use_flex else "") + "）",
+            f"🤖 開始批次 Gemini 分析（{len(batch_items)} 支影片"
+            + ("｜Flex 半價" if use_flex else "")
+            + ("｜背景執行" if will_use_bg else "")
+            + "）",
             type="primary",
             use_container_width=True,
             disabled=not can_batch,
             key="tab3_batch_run_btn",
         )
-        if run_batch_gem and batch_items:
-            progress_bar = st.progress(0.0)
-            status_box = st.empty()
-            total = len(batch_items)
-            rows: list[dict[str, str]] = []
 
-            for idx, (pp, orig_p, tr_p) in enumerate(batch_items):
-                def _bg_cb(ratio: float, msg: str, _i: int = idx, _name: str = pp.name) -> None:
-                    progress_bar.progress(min(max((_i + ratio) / total, 0.0), 1.0))
-                    status_box.info(f"[{_i + 1}/{total}] {_name} — {msg}")
-
-                try:
-                    tr_txt = _load_transcript_for_gemini(tr_p) if (tr_p and tr_p.is_file()) else ""
-                    run = analyze_video(
-                        proxy_video_path=pp,
-                        original_video_path=orig_p,
-                        model=model_a,
-                        mode=mode_a,
-                        service_tier=service_tier,
-                        criteria=editing_criteria,
-                        transcript_text=tr_txt,
-                        progress_callback=_bg_cb,
+        gem_batch_action = st.session_state.pop("_batch_gem_action", None)
+        if run_batch_gem and batch_items and not bg_running:
+            existing_flags = [
+                _has_existing_analysis_for_item(orig_p, model_a, mode_a)
+                for _, orig_p, _ in batch_items
+            ]
+            existing_cnt = sum(1 for f in existing_flags if f)
+            # Always require explicit paid-action double-confirmation when background mode is triggered
+            # or when duplicate records already exist.
+            if will_use_bg or existing_cnt > 0:
+                est_all = estimate_analysis_cost(
+                    durations_sec=durs,
+                    model=model_a,
+                    mode=mode_a,  # type: ignore[arg-type]
+                    service_tier=service_tier,  # type: ignore[arg-type]
+                    transcript_chars=tr_chars,
+                )
+                new_durs = [d for d, ex in zip(durs, existing_flags) if not ex]
+                new_tr_chars = sum(
+                    len(_load_transcript_for_gemini(tr))
+                    for (_, _, tr), ex in zip(batch_items, existing_flags)
+                    if (not ex and tr and tr.is_file())
+                )
+                est_new_twd = (
+                    float(
+                        estimate_analysis_cost(
+                            durations_sec=new_durs,
+                            model=model_a,
+                            mode=mode_a,  # type: ignore[arg-type]
+                            service_tier=service_tier,  # type: ignore[arg-type]
+                            transcript_chars=new_tr_chars,
+                        )["effective_twd_mid"]
                     )
-                    save_analysis_run(run)
-                    xml_name = "—"
-                    if auto_export_xml:
-                        out_xml = OUTPUTS_DIR / f"{Path(orig_p).stem}_{run.run_id}.xml"
-                        export_premiere_xml(
-                            original_video_path=orig_p,
-                            segments=run.segments,
-                            output_path=out_xml,
-                            include_auto_cut_sequence=batch_auto_cut,
-                        )
-                        xml_name = out_xml.name
-                    rows.append({
-                        "影片": pp.name,
-                        "標記數": str(len(run.segments)),
-                        "Tokens": f"{run.token_usage.get('total_token_count', 0):,}",
-                        "估算花費": f"${run.estimated_cost_usd:.4f}",
-                        "輸出 XML": xml_name,
-                        "狀態": "✅ 完成",
-                    })
-                except Exception as exc:
-                    rows.append({
-                        "影片": pp.name,
-                        "標記數": "-",
-                        "Tokens": "-",
-                        "估算花費": "-",
-                        "輸出 XML": str(exc),
-                        "狀態": "❌ 失敗",
-                    })
+                    if new_durs
+                    else 0.0
+                )
+                _batch_gemini_confirm_dialog(
+                    model_name=model_a,
+                    mode_name=mode_a,
+                    service_tier=service_tier,
+                    use_background=will_use_bg,
+                    existing_count=existing_cnt,
+                    total_count=len(batch_items),
+                    total_min=total_batch_sec / 60.0,
+                    all_twd_mid=float(est_all["effective_twd_mid"]),
+                    all_twd_low=float(est_all["effective_twd_low"]),
+                    all_twd_high=float(est_all["effective_twd_high"]),
+                    new_twd_mid=est_new_twd,
+                    max_concurrency=int(batch_concurrency),
+                )
+            else:
+                gem_batch_action = "all"
 
-            progress_bar.progress(1.0)
-            status_box.success(f"批次分析完成（共 {total} 支）！所有檔案皆已存入 `workspace/outputs/`。")
-            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+        if gem_batch_action in ("new_only", "all") and batch_items and not bg_running:
+            target_items = [
+                item
+                for item in batch_items
+                if (gem_batch_action == "all" or not _has_existing_analysis_for_item(item[1], model_a, mode_a))
+            ]
+            if target_items:
+                target_durs = [_cached_probe_duration(str(pp), pp.stat().st_mtime) for pp, _, _ in target_items]
+                use_bg_now = should_use_background_batch(service_tier, len(target_items), sum(target_durs))
+                if use_bg_now:
+                    try:
+                        start_gemini_batch_job(
+                            items=target_items,
+                            model=model_a,
+                            mode=mode_a,  # type: ignore[arg-type]
+                            service_tier=service_tier,  # type: ignore[arg-type]
+                            criteria=editing_criteria,
+                            max_concurrency=int(batch_concurrency),
+                            auto_export_xml=auto_export_xml,
+                            auto_cut_mode=batch_cut_mode,
+                            normalize_audio=batch_norm_audio,
+                        )
+                        st.toast("已啟動背景批次分析，可安心切換分頁或稍後回來查看！", icon="🛡️")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"無法啟動背景批次任務：{exc}")
+                else:
+                    progress_bar = st.progress(0.0)
+                    status_box = st.empty()
+                    total = len(target_items)
+                    rows: list[dict[str, str]] = []
+
+                    for idx, (pp, orig_p, tr_p) in enumerate(target_items):
+                        def _bg_cb(ratio: float, msg: str, _i: int = idx, _name: str = pp.name) -> None:
+                            progress_bar.progress(min(max((_i + ratio) / total, 0.0), 1.0))
+                            status_box.info(f"[{_i + 1}/{total}] {_name} — {msg}")
+
+                        try:
+                            tr_txt = _load_transcript_for_gemini(tr_p) if (tr_p and tr_p.is_file()) else ""
+                            run = analyze_video(
+                                proxy_video_path=pp,
+                                original_video_path=orig_p,
+                                model=model_a,
+                                mode=mode_a,
+                                service_tier=service_tier,
+                                criteria=editing_criteria,
+                                transcript_text=tr_txt,
+                                progress_callback=_bg_cb,
+                            )
+                            save_analysis_run(run)
+                            xml_name = "—"
+                            if auto_export_xml:
+                                out_xml = OUTPUTS_DIR / f"{Path(orig_p).stem}_{run.run_id}.xml"
+                                export_premiere_xml(
+                                    original_video_path=orig_p,
+                                    segments=run.segments,
+                                    output_path=out_xml,
+                                    auto_cut_mode=batch_cut_mode,
+                                    model_name=run.model,
+                                    normalize_audio=batch_norm_audio,
+                                )
+                                xml_name = out_xml.name
+                            rows.append({
+                                "影片": pp.name,
+                                "標記數": str(len(run.segments)),
+                                "Tokens": f"{run.token_usage.get('total_token_count', 0):,}",
+                                "估算花費": f"NT${compute_run_cost_usd(run) * USD_TO_TWD:.2f}",
+                                "輸出 XML": xml_name,
+                                "狀態": "✅ 完成",
+                            })
+                        except Exception as exc:
+                            rows.append({
+                                "影片": pp.name,
+                                "標記數": "-",
+                                "Tokens": "-",
+                                "估算花費": "-",
+                                "輸出 XML": str(exc),
+                                "狀態": "❌ 失敗",
+                            })
+
+                    progress_bar.progress(1.0)
+                    status_box.success(f"批次分析完成（共 {total} 支）！所有檔案皆已存入 `workspace/outputs/`。")
+                    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+        # Persistent background batch job status panel (survives refresh / tab switch / browser reopen)
+        bg_state = get_batch_state()
+        if bg_state is not None:
+            if bg_state.status == "running":
+                _render_live_batch_monitor()
+            else:
+                with st.container(border=True):
+                    sc1, sc2 = st.columns([3.5, 0.9], vertical_alignment="center")
+                    badge = {"completed": "✅", "stopped": "⏹️", "failed": "❌"}.get(bg_state.status, "📌")
+                    sc1.markdown(
+                        f"**{badge} 最近一次背景批次結果**（`{bg_state.model}`｜`{bg_state.mode}`｜{bg_state.started_at[:16]}）"
+                    )
+                    if sc2.button("清除紀錄", use_container_width=True, key="tab3_bg_clear_btn"):
+                        clear_batch_state()
+                        st.rerun()
+                    if bg_state.status == "completed":
+                        st.success(bg_state.current_message)
+                    elif bg_state.status == "stopped":
+                        st.warning(bg_state.current_message)
+                    else:
+                        st.error(bg_state.current_message)
+                    _render_batch_job_table(bg_state)
 
 
 def _build_all_criteria_templates() -> dict[str, EditingCriteria]:
@@ -2934,6 +3501,7 @@ def _render_criteria_slots(prefix: str) -> EditingCriteria:
     k_cut = f"{prefix}_cut"
     k_rev = f"{prefix}_review"
     k_pace = f"{prefix}_pacing"
+    k_ex = f"{prefix}_few_shot"
 
     if k_keep not in st.session_state:
         first = templates[tpl_keys[0]]
@@ -2941,6 +3509,11 @@ def _render_criteria_slots(prefix: str) -> EditingCriteria:
         st.session_state[k_cut] = first.cut_criteria
         st.session_state[k_rev] = first.review_criteria
         st.session_state[k_pace] = first.pacing_notes
+        st.session_state[k_ex] = first.few_shot_examples
+    elif k_ex not in st.session_state:
+        chosen = st.session_state.get(k_tpl, tpl_keys[0])
+        crit0 = templates.get(chosen) or templates[tpl_keys[0]]
+        st.session_state[k_ex] = crit0.few_shot_examples
 
     def _sync_slots() -> None:
         all_t = _build_all_criteria_templates()
@@ -2951,9 +3524,10 @@ def _render_criteria_slots(prefix: str) -> EditingCriteria:
             st.session_state[k_cut] = crit.cut_criteria
             st.session_state[k_rev] = crit.review_criteria
             st.session_state[k_pace] = crit.pacing_notes
+            st.session_state[k_ex] = crit.few_shot_examples
 
     st.selectbox(
-        "剪輯風格範本（選擇後自動帶入下方 4 格規則，仍可微調）",
+        "剪輯風格範本（自動帶入規則與切分示範，仍可微調）",
         options=tpl_keys,
         on_change=_sync_slots,
         key=k_tpl,
@@ -2980,16 +3554,25 @@ def _render_criteria_slots(prefix: str) -> EditingCriteria:
         )
     with r2c2:
         pace_val = st.text_area(
-            "⏱️ 節奏與額外規則（選填）",
+            "⏱️ 節奏與量化粒度規則（選填）",
             height=78,
-            placeholder="例如：精華壓在 60 秒內、重複段先保留由我進 PR 快轉",
+            placeholder="例如：高密度跳剪（平均 4～12 秒/段）、精華壓在 60 秒內",
             key=k_pace,
+        )
+    with st.expander("📋 風格切分示範（Few-Shot，隨風格檔自動連動）", expanded=False):
+        ex_val = st.text_area(
+            "切分結構示範",
+            height=115,
+            label_visibility="collapsed",
+            placeholder="每行一則示範，例如：- 0.0 ~ 2.0s → cut_stutter_repeat：開場準備空檔",
+            key=k_ex,
         )
     return EditingCriteria(
         keep_criteria=keep_val,
         cut_criteria=cut_val,
         review_criteria=rev_val,
         pacing_notes=pace_val,
+        few_shot_examples=ex_val,
     )
 
 
@@ -3007,263 +3590,490 @@ def _render_style_distiller_section(env_status: dict[str, dict[str, object]]) ->
 
     proxies = sorted(list_video_files(PROXIES_DIR), key=lambda p: p.stat().st_mtime, reverse=True)
     all_output_srts = sorted(OUTPUTS_DIR.glob("*.srt"), key=lambda p: p.stat().st_mtime, reverse=True)
+    store = load_style_store()
 
-    col_raw, col_fin = st.columns(2)
-    raw_video: Optional[Path] = None
-    final_video: Optional[Path] = None
-    raw_srt_path: Optional[Path] = None
-    final_srt_path: Optional[Path] = None
-
-    with col_raw:
-        st.markdown("**① 未剪輯原片（建議用 Proxy）**")
-        raw_src_mode = st.radio(
-            "原片來源",
-            options=["工作區 proxies/", "自訂資料夾"],
-            horizontal=True,
-            label_visibility="collapsed",
-            key="style_raw_src_mode",
-        )
-        if raw_src_mode == "工作區 proxies/":
-            if proxies:
-                raw_video = st.selectbox(
-                    "選取原片 Proxy",
-                    options=proxies,
-                    format_func=lambda p: f"{p.name} ({_format_size(p.stat().st_size)})",
-                    key="style_raw_proxy_sel",
-                )
-            else:
-                st.info("`proxies/` 尚無代理影片，可切換「自訂資料夾」選取。")
-        else:
-            raw_dir_str = _render_folder_picker_row(
-                label="原片資料夾",
-                input_key="style_raw_ext_dir",
-                default_value=str(PROXIES_DIR),
-                show_rescan=False,
-            )
-            raw_cands = list_video_files(clean_user_path(raw_dir_str)) if raw_dir_str.strip() else []
-            if raw_cands:
-                raw_video = st.selectbox(
-                    "選取原片檔案",
-                    options=raw_cands,
-                    format_func=lambda p: f"{p.name} ({_format_size(p.stat().st_size)})",
-                    key="style_raw_ext_sel",
-                )
-            elif raw_dir_str.strip():
-                st.caption("此資料夾內尚無影片檔。")
-
-        raw_srt_pool = list(all_output_srts)
-        if raw_video and raw_video.parent.is_dir():
-            seen_r = {str(p.resolve()) for p in raw_srt_pool}
-            for rs in sorted(raw_video.parent.glob("*.srt"), key=lambda p: p.stat().st_mtime, reverse=True):
-                if str(rs.resolve()) not in seen_r:
-                    raw_srt_pool.insert(0, rs)
-                    seen_r.add(str(rs.resolve()))
-
-        guessed_raw_srt = _guess_subtitle_for_proxy(raw_video) if raw_video else None
-        raw_srt_opts = ["（不附原片字幕）"] + [str(p) for p in raw_srt_pool]
-        raw_sig = str(raw_video.resolve()) if raw_video else ""
-        if st.session_state.get("_style_last_raw_for_srt") != raw_sig:
-            st.session_state["_style_last_raw_for_srt"] = raw_sig
-            st.session_state["style_raw_srt_sel"] = (
-                str(guessed_raw_srt) if (guessed_raw_srt and str(guessed_raw_srt) in raw_srt_opts) else raw_srt_opts[0]
-            )
-        elif st.session_state.get("style_raw_srt_sel") not in raw_srt_opts:
-            st.session_state["style_raw_srt_sel"] = raw_srt_opts[0]
-
-        raw_srt_choice = st.selectbox(
-            "原片字幕 .srt（自動對應，可手動更改）",
-            options=raw_srt_opts,
-            format_func=lambda x: x if x.startswith("（") else Path(x).name,
-            key="style_raw_srt_sel",
-        )
-        if not raw_srt_choice.startswith("（") and Path(raw_srt_choice).is_file():
-            raw_srt_path = Path(raw_srt_choice)
-
-    with col_fin:
-        st.markdown("**② 剪輯完成成片（你的參考範本）**")
-        fin_src_mode = st.radio(
-            "成片來源",
-            options=["自訂資料夾（成片）", "工作區 proxies/"],
-            horizontal=True,
-            label_visibility="collapsed",
-            key="style_fin_src_mode",
-        )
-        fin_matched_auto = False
-        if fin_src_mode == "工作區 proxies/":
-            if proxies:
-                guessed_fin = _guess_final_video_for_raw(raw_video, proxies) if raw_video else None
-                fin_sync_sig = f"proxy::{raw_sig}::{len(proxies)}"
-                if st.session_state.get("_style_last_fin_proxy_sig") != fin_sync_sig:
-                    st.session_state["_style_last_fin_proxy_sig"] = fin_sync_sig
-                    if guessed_fin and guessed_fin in proxies:
-                        st.session_state["style_fin_proxy_sel"] = guessed_fin
-                elif st.session_state.get("style_fin_proxy_sel") not in proxies:
-                    st.session_state["style_fin_proxy_sel"] = proxies[0]
-                final_video = st.selectbox(
-                    "選取成片 Proxy",
-                    options=proxies,
-                    format_func=lambda p: f"{p.name} ({_format_size(p.stat().st_size)})",
-                    key="style_fin_proxy_sel",
-                )
-                fin_matched_auto = bool(guessed_fin and final_video and guessed_fin == final_video)
-            else:
-                st.info("`proxies/` 尚無代理影片。")
-        else:
-            fin_dir_str = _render_folder_picker_row(
-                label="成片資料夾",
-                input_key="style_fin_ext_dir",
-                default_value="",
-                placeholder="點右側「📂 瀏覽」選擇剪輯成片資料夾",
-                show_rescan=False,
-            )
-            fin_cands = list_video_files(clean_user_path(fin_dir_str)) if fin_dir_str.strip() else []
-            if fin_cands:
-                guessed_fin = _guess_final_video_for_raw(raw_video, fin_cands) if raw_video else None
-                fin_sync_sig = f"ext::{raw_sig}::{fin_dir_str}::{len(fin_cands)}"
-                if st.session_state.get("_style_last_fin_ext_sig") != fin_sync_sig:
-                    st.session_state["_style_last_fin_ext_sig"] = fin_sync_sig
-                    if guessed_fin and guessed_fin in fin_cands:
-                        st.session_state["style_fin_ext_sel"] = guessed_fin
-                elif st.session_state.get("style_fin_ext_sel") not in fin_cands:
-                    st.session_state["style_fin_ext_sel"] = fin_cands[0]
-                final_video = st.selectbox(
-                    "選取成片檔案",
-                    options=fin_cands,
-                    format_func=lambda p: f"{p.name} ({_format_size(p.stat().st_size)})",
-                    key="style_fin_ext_sel",
-                )
-                fin_matched_auto = bool(guessed_fin and final_video and guessed_fin == final_video)
-            elif fin_dir_str.strip():
-                st.caption("此資料夾內尚無影片檔。")
-
-        if fin_matched_auto and final_video:
-            st.caption(f"✨ 已自動配對成片：`{final_video.name}`")
-        if final_video and final_video.stat().st_size > 60 * 1024 * 1024:
-            st.caption("💡 成片大於 60 MB，建議先在「FFmpeg 轉檔器」壓成 480p Proxy 上傳更快。")
-
-        fin_srt_pool = list(all_output_srts)
-        if final_video and final_video.parent.is_dir():
-            beside_srts = sorted(final_video.parent.glob("*.srt"), key=lambda p: p.stat().st_mtime, reverse=True)
-            seen = {str(p.resolve()) for p in fin_srt_pool}
-            for bs in beside_srts:
-                if str(bs.resolve()) not in seen:
-                    fin_srt_pool.insert(0, bs)
-                    seen.add(str(bs.resolve()))
-
-        guessed_fin_srt = _guess_subtitle_for_proxy(final_video) if final_video else None
-        fin_srt_opts = ["（不附成片字幕）"] + [str(p) for p in fin_srt_pool]
-        fin_sig = str(final_video.resolve()) if final_video else ""
-        if st.session_state.get("_style_last_fin_for_srt") != fin_sig:
-            st.session_state["_style_last_fin_for_srt"] = fin_sig
-            st.session_state["style_fin_srt_sel"] = (
-                str(guessed_fin_srt) if (guessed_fin_srt and str(guessed_fin_srt) in fin_srt_opts) else fin_srt_opts[0]
-            )
-        elif st.session_state.get("style_fin_srt_sel") not in fin_srt_opts:
-            st.session_state["style_fin_srt_sel"] = fin_srt_opts[0]
-
-        fin_srt_choice = st.selectbox(
-            "成片字幕 .srt（自動對應，可手動更改）",
-            options=fin_srt_opts,
-            format_func=lambda x: x if x.startswith("（") else Path(x).name,
-            key="style_fin_srt_sel",
-        )
-        if not fin_srt_choice.startswith("（") and Path(fin_srt_choice).is_file():
-            final_srt_path = Path(fin_srt_choice)
+    style_workflow = st.radio(
+        "風格萃取模式",
+        options=["單組精細配對", "多組批次萃取"],
+        horizontal=True,
+        label_visibility="collapsed",
+        key="style_workflow_mode",
+    )
 
     mode_labels = {
         "agentic": "Agentic 動態讀取（省 Token）",
         "static_1fps": "Static 1 FPS（穩定均勻）",
         "static_2fps_reasoning": "Static 2 FPS＋深度推理",
     }
-    s_col1, s_col2, s_col3 = st.columns([1.3, 1.5, 1.2], vertical_alignment="bottom")
-    with s_col1:
-        st_model = st.selectbox("分析模型", options=GEMINI_MODEL_OPTIONS, index=0, key="style_model")
-    with s_col2:
-        st_mode = st.selectbox(
-            "影片處理模式",
-            options=["agentic", "static_1fps", "static_2fps_reasoning"],
-            index=0,
-            format_func=lambda m: mode_labels[m],
-            key="style_mode",
-        )
-    with s_col3:
-        st_flex = st.checkbox("⚡ Flex 省錢模式（50% off）", value=False, key="style_flex")
-    st_tier = "flex" if st_flex else "standard"
 
-    raw_tr_txt = _load_transcript_for_gemini(raw_srt_path) if raw_srt_path else ""
-    fin_tr_txt = _load_transcript_for_gemini(final_srt_path) if final_srt_path else ""
+    if style_workflow == "單組精細配對":
+        col_raw, col_fin = st.columns(2)
+        raw_video: Optional[Path] = None
+        final_video: Optional[Path] = None
+        raw_srt_path: Optional[Path] = None
+        final_srt_path: Optional[Path] = None
 
-    if raw_video and final_video:
-        raw_d = _cached_probe_duration(str(raw_video), raw_video.stat().st_mtime)
-        fin_d = _cached_probe_duration(str(final_video), final_video.stat().st_mtime)
-        _render_cost_estimate_box(
-            [raw_d, fin_d],
-            [(st_model, st_mode)],
-            st_tier,
-            transcript_chars=len(raw_tr_txt) + len(fin_tr_txt),
-        )
-
-    same_file_warn = bool(raw_video and final_video and raw_video.resolve() == final_video.resolve())
-    if same_file_warn:
-        st.warning("原片與成片目前選到同一個檔案，請分別選擇未剪輯原片與剪輯成片。")
-
-    can_extract = bool(gem_ready and raw_video and final_video and not same_file_warn)
-    if st.button(
-        "🎨 開始比對並萃取剪輯風格（階段 A）" + ("｜Flex 半價" if st_flex else ""),
-        type="primary",
-        use_container_width=True,
-        disabled=not can_extract,
-        key="style_extract_btn",
-    ):
-        pbar = st.progress(0.0)
-        sbox = st.empty()
-
-        def _st_cb(ratio: float, msg: str) -> None:
-            pbar.progress(min(max(ratio, 0.0), 1.0))
-            sbox.info(msg)
-
-        try:
-            rec = extract_style_from_pair(
-                raw_video_path=raw_video,  # type: ignore[arg-type]
-                final_video_path=final_video,  # type: ignore[arg-type]
-                raw_transcript_text=raw_tr_txt,
-                final_transcript_text=fin_tr_txt,
-                model=st_model,
-                mode=st_mode,  # type: ignore[arg-type]
-                service_tier=st_tier,  # type: ignore[arg-type]
-                progress_callback=_st_cb,
+        with col_raw:
+            st.markdown("**① 未剪輯原片（建議用 Proxy）**")
+            raw_src_mode = st.radio(
+                "原片來源",
+                options=["工作區 proxies/", "自訂資料夾"],
+                horizontal=True,
+                label_visibility="collapsed",
+                key="style_raw_src_mode",
             )
-            pbar.progress(1.0)
-            sbox.success(f"風格樣本萃取完成（耗時 {rec.elapsed_sec:.1f}s｜約 ${rec.estimated_cost_usd:.4f}）！")
-            st.rerun()
-        except Exception as exc:
-            sbox.error(f"風格萃取失敗：{exc}")
+            if raw_src_mode == "工作區 proxies/":
+                if proxies:
+                    raw_video = st.selectbox(
+                        "選取原片 Proxy",
+                        options=proxies,
+                        format_func=lambda p: f"{p.name} ({_format_size(p.stat().st_size)})",
+                        key="style_raw_proxy_sel",
+                    )
+                else:
+                    st.info("`proxies/` 尚無代理影片，可切換「自訂資料夾」選取。")
+            else:
+                raw_dir_str = _render_folder_picker_row(
+                    label="原片資料夾",
+                    input_key="style_raw_ext_dir",
+                    default_value=str(PROXIES_DIR),
+                    show_rescan=False,
+                )
+                raw_cands = list_video_files(clean_user_path(raw_dir_str)) if raw_dir_str.strip() else []
+                if raw_cands:
+                    raw_video = st.selectbox(
+                        "選取原片檔案",
+                        options=raw_cands,
+                        format_func=lambda p: f"{p.name} ({_format_size(p.stat().st_size)})",
+                        key="style_raw_ext_sel",
+                    )
+                elif raw_dir_str.strip():
+                    st.caption("此資料夾內尚無影片檔。")
+
+            raw_srt_pool = list(all_output_srts)
+            if raw_video and raw_video.parent.is_dir():
+                seen_r = {str(p.resolve()) for p in raw_srt_pool}
+                for rs in sorted(raw_video.parent.glob("*.srt"), key=lambda p: p.stat().st_mtime, reverse=True):
+                    if str(rs.resolve()) not in seen_r:
+                        raw_srt_pool.insert(0, rs)
+                        seen_r.add(str(rs.resolve()))
+
+            guessed_raw_srt = _guess_subtitle_for_proxy(raw_video) if raw_video else None
+            raw_srt_opts = ["（不附原片字幕）"] + [str(p) for p in raw_srt_pool]
+            raw_sig = str(raw_video.resolve()) if raw_video else ""
+            if st.session_state.get("_style_last_raw_for_srt") != raw_sig:
+                st.session_state["_style_last_raw_for_srt"] = raw_sig
+                st.session_state["style_raw_srt_sel"] = (
+                    str(guessed_raw_srt) if (guessed_raw_srt and str(guessed_raw_srt) in raw_srt_opts) else raw_srt_opts[0]
+                )
+            elif st.session_state.get("style_raw_srt_sel") not in raw_srt_opts:
+                st.session_state["style_raw_srt_sel"] = raw_srt_opts[0]
+
+            raw_srt_choice = st.selectbox(
+                "原片字幕 .srt（自動對應，可手動更改）",
+                options=raw_srt_opts,
+                format_func=lambda x: x if x.startswith("（") else Path(x).name,
+                key="style_raw_srt_sel",
+            )
+            if not raw_srt_choice.startswith("（") and Path(raw_srt_choice).is_file():
+                raw_srt_path = Path(raw_srt_choice)
+
+        with col_fin:
+            st.markdown("**② 剪輯完成成片（你的參考範本）**")
+            fin_src_mode = st.radio(
+                "成片來源",
+                options=["自訂資料夾（成片）", "工作區 proxies/"],
+                horizontal=True,
+                label_visibility="collapsed",
+                key="style_fin_src_mode",
+            )
+            if fin_src_mode == "工作區 proxies/":
+                if proxies:
+                    guessed_fin = _guess_final_video_for_raw(raw_video, proxies) if raw_video else None
+                    fin_sync_sig = f"proxy::{raw_sig}::{len(proxies)}"
+                    if st.session_state.get("_style_last_fin_proxy_sig") != fin_sync_sig:
+                        st.session_state["_style_last_fin_proxy_sig"] = fin_sync_sig
+                        if guessed_fin and guessed_fin in proxies:
+                            st.session_state["style_fin_proxy_sel"] = guessed_fin
+                    elif st.session_state.get("style_fin_proxy_sel") not in proxies:
+                        st.session_state["style_fin_proxy_sel"] = proxies[0]
+                    is_auto_fin = bool(guessed_fin and st.session_state.get("style_fin_proxy_sel") == guessed_fin)
+                    fin_label = "選取成片 Proxy　✨ 已自動配對" if is_auto_fin else "選取成片 Proxy"
+                    final_video = st.selectbox(
+                        fin_label,
+                        options=proxies,
+                        format_func=lambda p: f"{p.name} ({_format_size(p.stat().st_size)})",
+                        key="style_fin_proxy_sel",
+                    )
+                else:
+                    st.info("`proxies/` 尚無代理影片。")
+            else:
+                fin_dir_str = _render_folder_picker_row(
+                    label="成片資料夾",
+                    input_key="style_fin_ext_dir",
+                    default_value="",
+                    placeholder="點右側「📂 瀏覽」選擇剪輯成片資料夾",
+                    show_rescan=False,
+                )
+                fin_cands = list_video_files(clean_user_path(fin_dir_str)) if fin_dir_str.strip() else []
+                if fin_cands:
+                    guessed_fin = _guess_final_video_for_raw(raw_video, fin_cands) if raw_video else None
+                    fin_sync_sig = f"ext::{raw_sig}::{fin_dir_str}::{len(fin_cands)}"
+                    if st.session_state.get("_style_last_fin_ext_sig") != fin_sync_sig:
+                        st.session_state["_style_last_fin_ext_sig"] = fin_sync_sig
+                        if guessed_fin and guessed_fin in fin_cands:
+                            st.session_state["style_fin_ext_sel"] = guessed_fin
+                    elif st.session_state.get("style_fin_ext_sel") not in fin_cands:
+                        st.session_state["style_fin_ext_sel"] = fin_cands[0]
+                    is_auto_fin = bool(guessed_fin and st.session_state.get("style_fin_ext_sel") == guessed_fin)
+                    fin_label = "選取成片檔案　✨ 已自動配對" if is_auto_fin else "選取成片檔案"
+                    final_video = st.selectbox(
+                        fin_label,
+                        options=fin_cands,
+                        format_func=lambda p: f"{p.name} ({_format_size(p.stat().st_size)})",
+                        key="style_fin_ext_sel",
+                    )
+                elif fin_dir_str.strip():
+                    st.caption("此資料夾內尚無影片檔。")
+
+            fin_srt_pool = list(all_output_srts)
+            if final_video and final_video.parent.is_dir():
+                beside_srts = sorted(final_video.parent.glob("*.srt"), key=lambda p: p.stat().st_mtime, reverse=True)
+                seen = {str(p.resolve()) for p in fin_srt_pool}
+                for bs in beside_srts:
+                    if str(bs.resolve()) not in seen:
+                        fin_srt_pool.insert(0, bs)
+                        seen.add(str(bs.resolve()))
+
+            guessed_fin_srt = _guess_subtitle_for_proxy(final_video) if final_video else None
+            fin_srt_opts = ["（不附成片字幕）"] + [str(p) for p in fin_srt_pool]
+            fin_sig = str(final_video.resolve()) if final_video else ""
+            if st.session_state.get("_style_last_fin_for_srt") != fin_sig:
+                st.session_state["_style_last_fin_for_srt"] = fin_sig
+                st.session_state["style_fin_srt_sel"] = (
+                    str(guessed_fin_srt) if (guessed_fin_srt and str(guessed_fin_srt) in fin_srt_opts) else fin_srt_opts[0]
+                )
+            elif st.session_state.get("style_fin_srt_sel") not in fin_srt_opts:
+                st.session_state["style_fin_srt_sel"] = fin_srt_opts[0]
+
+            fin_srt_choice = st.selectbox(
+                "成片字幕 .srt（自動對應，可手動更改）",
+                options=fin_srt_opts,
+                format_func=lambda x: x if x.startswith("（") else Path(x).name,
+                key="style_fin_srt_sel",
+            )
+            if not fin_srt_choice.startswith("（") and Path(fin_srt_choice).is_file():
+                final_srt_path = Path(fin_srt_choice)
+            if final_video and final_video.stat().st_size > 60 * 1024 * 1024:
+                st.caption("💡 成片大於 60 MB，建議先在「FFmpeg 轉檔器」壓成 480p Proxy 上傳更快。")
+
+        s_col1, s_col2, s_col3 = st.columns([1.3, 1.5, 1.2], vertical_alignment="bottom")
+        with s_col1:
+            st_model = st.selectbox("分析模型", options=GEMINI_MODEL_OPTIONS, index=0, key="style_model")
+        with s_col2:
+            st_mode = st.selectbox(
+                "影片處理模式",
+                options=["agentic", "static_1fps", "static_2fps_reasoning"],
+                index=0,
+                format_func=lambda m: mode_labels[m],
+                key="style_mode",
+            )
+        with s_col3:
+            st_flex = st.checkbox("⚡ Flex 省錢模式（50% off）", value=False, key="style_flex")
+        st_tier = "flex" if st_flex else "standard"
+
+        raw_tr_txt = _load_transcript_for_gemini(raw_srt_path) if raw_srt_path else ""
+        fin_tr_txt = _load_transcript_for_gemini(final_srt_path) if final_srt_path else ""
+
+        if raw_video and final_video:
+            raw_d = _cached_probe_duration(str(raw_video), raw_video.stat().st_mtime)
+            fin_d = _cached_probe_duration(str(final_video), final_video.stat().st_mtime)
+            _render_cost_estimate_box(
+                [raw_d, fin_d],
+                [(st_model, st_mode)],
+                st_tier,
+                transcript_chars=len(raw_tr_txt) + len(fin_tr_txt),
+            )
+
+        same_file_warn = bool(raw_video and final_video and raw_video.resolve() == final_video.resolve())
+        if same_file_warn:
+            st.warning("原片與成片目前選到同一個檔案，請分別選擇未剪輯原片與剪輯成片。")
+
+        can_extract = bool(gem_ready and raw_video and final_video and not same_file_warn)
+        if st.button(
+            "🎨 開始比對並萃取剪輯風格（階段 A）" + ("｜Flex 半價" if st_flex else ""),
+            type="primary",
+            use_container_width=True,
+            disabled=not can_extract,
+            key="style_extract_btn",
+        ):
+            pbar = st.progress(0.0)
+            sbox = st.empty()
+
+            def _st_cb(ratio: float, msg: str) -> None:
+                pbar.progress(min(max(ratio, 0.0), 1.0))
+                sbox.info(msg)
+
+            try:
+                rec = extract_style_from_pair(
+                    raw_video_path=raw_video,  # type: ignore[arg-type]
+                    final_video_path=final_video,  # type: ignore[arg-type]
+                    raw_transcript_text=raw_tr_txt,
+                    final_transcript_text=fin_tr_txt,
+                    model=st_model,
+                    mode=st_mode,  # type: ignore[arg-type]
+                    service_tier=st_tier,  # type: ignore[arg-type]
+                    progress_callback=_st_cb,
+                )
+                pbar.progress(1.0)
+                sbox.success(
+                    f"風格樣本萃取完成（耗時 {rec.elapsed_sec:.1f}s｜約 NT${rec.estimated_cost_usd * USD_TO_TWD:.2f}）！"
+                )
+                st.rerun()
+            except Exception as exc:
+                sbox.error(f"風格萃取失敗：{exc}")
+    else:
+        # Batch Style Extraction mode: hide individual dropdowns, auto-pair by folder
+        b_col_raw, b_col_fin = st.columns(2)
+        with b_col_raw:
+            st.markdown("**① 原片資料夾**")
+            b_raw_mode = st.radio(
+                "批次原片來源",
+                options=["工作區 proxies/", "自訂資料夾"],
+                horizontal=True,
+                label_visibility="collapsed",
+                key="style_batch_raw_mode",
+            )
+            if b_raw_mode == "工作區 proxies/":
+                b_raw_dir = PROXIES_DIR
+                b_raw_cands = list(proxies)
+            else:
+                b_raw_dir_str = _render_folder_picker_row(
+                    label="原片資料夾",
+                    input_key="style_batch_raw_dir",
+                    default_value=str(PROXIES_DIR),
+                    show_rescan=False,
+                )
+                b_raw_dir = clean_user_path(b_raw_dir_str) if b_raw_dir_str.strip() else Path("")
+                b_raw_cands = list_video_files(b_raw_dir) if b_raw_dir_str.strip() else []
+
+        with b_col_fin:
+            st.markdown("**② 成片資料夾**")
+            b_fin_mode = st.radio(
+                "批次成片來源",
+                options=["工作區 proxies/", "自訂資料夾"],
+                horizontal=True,
+                label_visibility="collapsed",
+                key="style_batch_fin_mode",
+            )
+            if b_fin_mode == "工作區 proxies/":
+                b_fin_dir = PROXIES_DIR
+                b_fin_cands = list(proxies)
+            else:
+                b_fin_dir_str = _render_folder_picker_row(
+                    label="成片資料夾",
+                    input_key="style_batch_fin_dir",
+                    default_value="",
+                    placeholder="點右側「📂 瀏覽」選擇剪輯成片資料夾",
+                    show_rescan=False,
+                )
+                b_fin_dir = clean_user_path(b_fin_dir_str) if b_fin_dir_str.strip() else Path("")
+                b_fin_cands = list_video_files(b_fin_dir) if b_fin_dir_str.strip() else []
+
+        same_batch_folder = bool(
+            b_raw_dir
+            and b_fin_dir
+            and str(b_raw_dir)
+            and str(b_fin_dir)
+            and b_raw_dir.resolve() == b_fin_dir.resolve()
+        )
+        matched_pairs = _auto_pair_raw_and_final_videos(b_raw_cands, b_fin_cands, same_folder=same_batch_folder)
+
+        s_col1, s_col2, s_col3 = st.columns([1.3, 1.5, 1.2], vertical_alignment="bottom")
+        with s_col1:
+            st_model = st.selectbox("分析模型", options=GEMINI_MODEL_OPTIONS, index=0, key="style_model")
+        with s_col2:
+            st_mode = st.selectbox(
+                "影片處理模式",
+                options=["agentic", "static_1fps", "static_2fps_reasoning"],
+                index=0,
+                format_func=lambda m: mode_labels[m],
+                key="style_mode",
+            )
+        with s_col3:
+            st_flex = st.checkbox("⚡ Flex 省錢模式（50% off）", value=False, key="style_flex")
+        st_tier = "flex" if st_flex else "standard"
+
+        if not matched_pairs:
+            st.info("沒有可以配對的影片。")
+        else:
+            existing_flags = [
+                _pair_has_existing_sample(item["raw_video"], item["final_video"], store.samples)  # type: ignore[arg-type]
+                for item in matched_pairs
+            ]
+            existing_cnt = sum(1 for f in existing_flags if f)
+            new_cnt = len(matched_pairs) - existing_cnt
+            summary_note = f"｜其中 **{existing_cnt}** 組已有紀錄、**{new_cnt}** 組為新配對" if existing_cnt else ""
+            st.markdown(f"✨ 已自動配對出 **{len(matched_pairs)} 組**影片{summary_note}")
+
+            preview_rows = []
+            est_durations: list[float] = []
+            est_tr_chars = 0
+            for item, has_rec in zip(matched_pairs, existing_flags):
+                rp: Path = item["raw_video"]  # type: ignore[assignment]
+                fp: Path = item["final_video"]  # type: ignore[assignment]
+                rs: Optional[Path] = item["raw_srt"]  # type: ignore[assignment]
+                fs: Optional[Path] = item["final_srt"]  # type: ignore[assignment]
+                est_durations.append(_cached_probe_duration(str(rp), rp.stat().st_mtime))
+                est_durations.append(_cached_probe_duration(str(fp), fp.stat().st_mtime))
+                if rs and rs.is_file():
+                    est_tr_chars += len(_load_transcript_for_gemini(rs))
+                if fs and fs.is_file():
+                    est_tr_chars += len(_load_transcript_for_gemini(fs))
+                preview_rows.append(
+                    {
+                        "原片": rp.name,
+                        "成片": fp.name,
+                        "原片字幕": rs.name if rs else "（無）",
+                        "成片字幕": fs.name if fs else "（無）",
+                        "狀態": "✅ 已萃取" if has_rec else "🆕 新配對",
+                    }
+                )
+
+            st.dataframe(pd.DataFrame(preview_rows), use_container_width=True, hide_index=True)
+
+            _render_cost_estimate_box(
+                est_durations,
+                [(st_model, st_mode)],
+                st_tier,
+                transcript_chars=est_tr_chars,
+            )
+
+            run_batch_style_btn = st.button(
+                f"🎨 批次萃取全部 {len(matched_pairs)} 組（階段 A）" + ("｜Flex 半價" if st_flex else ""),
+                type="primary",
+                use_container_width=True,
+                disabled=not gem_ready,
+                key="style_batch_extract_btn",
+            )
+
+            batch_style_action = st.session_state.pop("_batch_style_action", None)
+            if run_batch_style_btn:
+                if existing_cnt > 0:
+                    _batch_style_confirm_dialog(existing_cnt, len(matched_pairs))
+                else:
+                    batch_style_action = "all"
+
+            if batch_style_action in ("new_only", "all"):
+                target_pairs = [
+                    item
+                    for item, has_rec in zip(matched_pairs, existing_flags)
+                    if (batch_style_action == "all" or not has_rec)
+                ]
+                if target_pairs:
+                    pbar = st.progress(0.0)
+                    sbox = st.empty()
+                    done_rows = []
+                    total_p = len(target_pairs)
+                    for idx, item in enumerate(target_pairs):
+                        rp = item["raw_video"]  # type: ignore[assignment]
+                        fp = item["final_video"]  # type: ignore[assignment]
+                        rs = item["raw_srt"]  # type: ignore[assignment]
+                        fs = item["final_srt"]  # type: ignore[assignment]
+                        r_txt = _load_transcript_for_gemini(rs) if rs else ""
+                        f_txt = _load_transcript_for_gemini(fs) if fs else ""
+
+                        def _bst_cb(ratio: float, msg: str, _i: int = idx, _name: str = fp.name) -> None:
+                            overall = (_i + ratio * 0.98) / total_p
+                            pbar.progress(min(max(overall, 0.0), 1.0))
+                            sbox.info(f"[{_i + 1}/{total_p}] {_name} — {msg}（總進度 {overall * 100:.0f}%）")
+
+                        try:
+                            rec = extract_style_from_pair(
+                                raw_video_path=rp,
+                                final_video_path=fp,
+                                raw_transcript_text=r_txt,
+                                final_transcript_text=f_txt,
+                                model=st_model,
+                                mode=st_mode,  # type: ignore[arg-type]
+                                service_tier=st_tier,  # type: ignore[arg-type]
+                                progress_callback=_bst_cb,
+                            )
+                            done_rows.append(
+                                {
+                                    "配對": f"{rp.name} → {fp.name}",
+                                    "耗時": f"{rec.elapsed_sec:.1f}s",
+                                    "估算費用": f"NT${rec.estimated_cost_usd * USD_TO_TWD:.2f}",
+                                    "狀態": "✅ 完成",
+                                }
+                            )
+                        except Exception as exc:
+                            done_rows.append(
+                                {
+                                    "配對": f"{rp.name} → {fp.name}",
+                                    "耗時": "-",
+                                    "估算費用": "-",
+                                    "狀態": f"❌ {exc}",
+                                }
+                            )
+                    pbar.progress(1.0)
+                    st.session_state["_batch_style_last_rows"] = done_rows
+                    st.toast(f"批次風格萃取完成（共 {total_p} 組）！", icon="🎨")
+                    st.rerun()
+
+            last_bstyle_rows = st.session_state.get("_batch_style_last_rows")
+            if last_bstyle_rows:
+                st.caption("最近一次批次萃取結果")
+                st.dataframe(pd.DataFrame(last_bstyle_rows), use_container_width=True, hide_index=True)
 
     # Stage B: Saved samples & distilled profiles
     store = load_style_store()
 
     if store.samples:
-        st.markdown(f"**已萃取樣本（共 {len(store.samples)} 組）**")
-        m_col1, m_col2, m_col3 = st.columns([2.2, 1.4, 1.2], vertical_alignment="bottom")
+        st.markdown(f"**已萃取樣本（共 {len(store.samples)} 組｜本機儲存於 `workspace/style_profiles.json`）**")
         sample_map = {s.sample_id: s for s in store.samples}
-        chosen_ids = m_col1.multiselect(
-            "選擇要整合成風格檔的樣本（階段 B）",
-            options=[s.sample_id for s in store.samples],
-            default=[s.sample_id for s in store.samples],
-            format_func=lambda sid: f"{sample_map[sid].raw_video_name} → {sample_map[sid].final_video_name}",
+        all_sample_ids = [s.sample_id for s in store.samples]
+        idx_map = {s.sample_id: i + 1 for i, s in enumerate(store.samples)}
+
+        # Auto-include newly extracted samples into selection while preserving manual unselections
+        known_ids: set[str] = set(st.session_state.get("_style_known_sample_ids", []))
+        if "style_merge_select" not in st.session_state:
+            st.session_state["style_merge_select"] = list(all_sample_ids)
+        else:
+            cur_sel = [sid for sid in st.session_state["style_merge_select"] if sid in sample_map]
+            new_ids = [sid for sid in all_sample_ids if sid not in known_ids]
+            st.session_state["style_merge_select"] = new_ids + [sid for sid in cur_sel if sid not in new_ids]
+        st.session_state["_style_known_sample_ids"] = list(all_sample_ids)
+
+        def _format_sample_chip(sid: str) -> str:
+            s = sample_map[sid]
+            r_clean = _canonical_stem(Path(s.raw_video_name))
+            f_clean = _canonical_stem(Path(s.final_video_name))
+            return f"#{idx_map[sid]} {r_clean} → {f_clean}"
+
+        chosen_ids = st.multiselect(
+            "選擇要整合平均化的樣本（階段 B）",
+            options=all_sample_ids,
+            format_func=_format_sample_chip,
             key="style_merge_select",
         )
-        new_prof_name = m_col2.text_input(
+        m_col1, m_col2 = st.columns([2.2, 1.4], vertical_alignment="bottom")
+        new_prof_name = m_col1.text_input(
             "風格檔名稱（選填）",
             placeholder="例如：實作課標準剪輯風格",
             key="style_merge_name",
         )
-        merge_label = "✨ 整合蒸餾風格檔" if len(chosen_ids) >= 2 else "💾 存為個人風格檔"
-        if m_col3.button(
+        merge_label = (
+            f"✨ 整合蒸餾風格檔（平均化 {len(chosen_ids)} 組）"
+            if len(chosen_ids) >= 2
+            else "💾 存為個人風格檔"
+        )
+        if m_col2.button(
             merge_label,
             type="primary",
             use_container_width=True,
             disabled=(len(chosen_ids) == 0 or (len(chosen_ids) >= 2 and not gem_ready)),
+            help="選取 2 組以上樣本時，將呼叫 Gemini 自動整合去重並平均化共通剪輯規則；僅選 1 組則直接存為個人風格檔。",
             key="style_merge_btn",
         ):
             try:
@@ -3291,7 +4101,9 @@ def _render_style_distiller_section(env_status: dict[str, dict[str, object]]) ->
                     st.markdown(f"**🟡 黃色待確認標準**\n\n{smp.review_criteria or '（無）'}")
                 with r2:
                     st.markdown(f"**🔴 紅色可刪標準**\n\n{smp.cut_criteria or '（無）'}")
-                    st.markdown(f"**⏱️ 節奏與額外規則**\n\n{smp.pacing_notes or '（無）'}")
+                    st.markdown(f"**⏱️ 節奏與量化規則**\n\n{smp.pacing_notes or '（無）'}")
+                if smp.few_shot_examples.strip():
+                    st.markdown(f"**📋 風格切分示範**\n\n{smp.few_shot_examples}")
                 b_save, b_del = st.columns([1.4, 0.7])
                 if b_save.button("💾 直接存為風格檔", key=f"style_smp_save_{smp.sample_id}", use_container_width=True):
                     prof = upsert_style_profile(
@@ -3316,7 +4128,13 @@ def _render_style_distiller_section(env_status: dict[str, dict[str, object]]) ->
                 ed_cut = pc2.text_area("🔴 紅色可刪標準", value=prof.cut_criteria, height=78, key=f"prof_cut_{prof.profile_id}")
                 pc3, pc4 = st.columns(2)
                 ed_rev = pc3.text_area("🟡 黃色待確認標準", value=prof.review_criteria, height=78, key=f"prof_rev_{prof.profile_id}")
-                ed_pace = pc4.text_area("⏱️ 節奏與額外規則", value=prof.pacing_notes, height=78, key=f"prof_pace_{prof.profile_id}")
+                ed_pace = pc4.text_area("⏱️ 節奏與量化規則", value=prof.pacing_notes, height=78, key=f"prof_pace_{prof.profile_id}")
+                ed_ex = st.text_area(
+                    "📋 風格切分示範（Few-Shot，控制切分細度）",
+                    value=prof.few_shot_examples,
+                    height=110,
+                    key=f"prof_ex_{prof.profile_id}",
+                )
                 p_save, p_del = st.columns([1.4, 0.7])
                 if p_save.button("💾 儲存修改", key=f"prof_save_{prof.profile_id}", use_container_width=True):
                     upsert_style_profile(
@@ -3326,6 +4144,7 @@ def _render_style_distiller_section(env_status: dict[str, dict[str, object]]) ->
                             cut_criteria=ed_cut,
                             review_criteria=ed_rev,
                             pacing_notes=ed_pace,
+                            few_shot_examples=ed_ex,
                         ),
                         source_sample_ids=prof.source_sample_ids,
                         profile_id=prof.profile_id,

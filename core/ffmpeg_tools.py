@@ -77,6 +77,7 @@ class MediaInfo(BaseModel):
     duration_sec: float
     width: int = 0
     height: int = 0
+    rotation: int = 0
     fps: float = 0.0
     video_codec: str = ""
     audio_codec: Optional[str] = None
@@ -214,6 +215,25 @@ def probe_media(input_path: str | Path) -> MediaInfo:
 
     width = int(video_stream.get("width", 0)) if video_stream else 0
     height = int(video_stream.get("height", 0)) if video_stream else 0
+    rotation = 0
+    if video_stream:
+        # Detect portrait phone video rotation from Display Matrix side_data or legacy tags.rotate
+        raw_rot = None
+        for sd in video_stream.get("side_data_list") or []:
+            if isinstance(sd, dict) and sd.get("rotation") is not None:
+                raw_rot = sd.get("rotation")
+                break
+        if raw_rot is None:
+            tags = video_stream.get("tags") or {}
+            if isinstance(tags, dict) and tags.get("rotate") is not None:
+                raw_rot = tags.get("rotate")
+        if raw_rot is not None:
+            try:
+                rotation = int(round(float(raw_rot)))
+            except (TypeError, ValueError):
+                rotation = 0
+        if abs(rotation) % 180 == 90 and width > 0 and height > 0:
+            width, height = height, width
     fps = 0.0
     if video_stream:
         fps = _parse_fps(video_stream.get("avg_frame_rate")) or _parse_fps(
@@ -241,6 +261,7 @@ def probe_media(input_path: str | Path) -> MediaInfo:
         duration_sec=duration_sec,
         width=width,
         height=height,
+        rotation=rotation,
         fps=fps,
         video_codec=str(video_stream.get("codec_name", "")) if video_stream else "",
         audio_codec=str(audio_stream.get("codec_name")) if audio_stream else None,
