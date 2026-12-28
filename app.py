@@ -43,11 +43,32 @@ from core.config import (
     clean_user_path,
     ensure_workspace_dirs,
     list_video_files,
+    list_video_files_recursive,
     load_env,
     load_glossary_store,
     load_local_glossary,
+    lookup_original_for_proxy,
+    register_folder_originals,
     save_glossary_store,
     save_local_glossary,
+)
+from core.gemini_batch_api import (
+    ACTIVE_BATCH_STATES,
+    DONE_SUCCESS_STATES,
+    cancel_cloud_batch_job,
+    delete_cloud_batch_record,
+    load_cloud_batch_store,
+    refresh_and_collect_cloud_batch_job,
+    submit_cloud_batch_job,
+)
+from core.pipeline_runner import (
+    clear_pipeline_state,
+    find_existing_proxy_for_original,
+    find_existing_srt_for_original,
+    get_pipeline_state,
+    is_pipeline_running,
+    request_stop_pipeline,
+    start_full_pipeline_job,
 )
 from core.ffmpeg_tools import (
     CODEC_RECOMMENDED_CRF,
@@ -139,7 +160,7 @@ def _start_auto_exit_watchdog(grace_seconds: float = 6.0) -> None:
                 active = rt._session_mgr.num_active_sessions()
             except Exception:
                 continue
-            if active > 0 or is_batch_running():
+            if active > 0 or is_batch_running() or is_pipeline_running():
                 if active > 0:
                     ever_connected = True
                 zero_since = None
@@ -198,6 +219,20 @@ def _inject_ui_css() -> None:
             opacity: 0.72;
             font-size: 0.95rem;
             margin-left: 4px;
+        }
+        /* Vertical divider separating Standard Workflow tabs (1-3) from Batch & Tuning tabs (4-5) */
+        div[data-testid="stTabs"] button[data-baseweb="tab"]:nth-of-type(4) {
+            position: relative;
+            margin-left: 18px;
+        }
+        div[data-testid="stTabs"] button[data-baseweb="tab"]:nth-of-type(4)::before {
+            content: "";
+            position: absolute;
+            left: -10px;
+            top: 22%;
+            height: 56%;
+            width: 1px;
+            background: rgba(148, 163, 184, 0.45);
         }
         </style>
         """,
@@ -263,6 +298,42 @@ def _browse_folder_dialog(initial_dir: str = "") -> Optional[str]:
         return chosen if chosen else None
     except Exception:
         return None
+
+
+def _browse_files_dialog(initial_dir: str = "") -> list[str]:
+    """Open a native OS multi-file picker dialog for selecting scattered video files."""
+    init_path = clean_user_path(initial_dir) if initial_dir.strip() else WORKSPACE_DIR
+    if not init_path.is_dir():
+        init_path = WORKSPACE_DIR
+
+    script = (
+        "import json, sys, tkinter as tk; from tkinter import filedialog as fd; "
+        "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); "
+        "fs = fd.askopenfilenames(initialdir=sys.argv[1], title='選取影片檔案（可多選）', "
+        "filetypes=[('影片檔案', '*.mp4 *.mov *.mkv *.avi *.m4v *.mts *.m2ts *.webm'), ('所有檔案', '*.*')]); "
+        "r.destroy(); print(json.dumps(list(fs), ensure_ascii=False), end='')"
+    )
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        import json
+
+        proc = subprocess.run(
+            [sys.executable, "-c", script, str(init_path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env={**os.environ, "PYTHONUTF8": "1"},
+            creationflags=creationflags,
+            timeout=180,
+            check=False,
+        )
+        raw = (proc.stdout or "").strip()
+        if not raw:
+            return []
+        parsed = json.loads(raw)
+        return [str(x) for x in parsed if str(x).strip()] if isinstance(parsed, list) else []
+    except Exception:
+        return []
 
 
 def _render_folder_picker_row(
@@ -559,6 +630,22 @@ def _render_sidebar() -> dict[str, dict[str, object]]:
             tot_n = bg_st.total if bg_st else 0
             _render_sidebar_status_box(
                 [("🔄", f"<strong>背景批次中</strong>（{done_n}/{tot_n}｜關頁不中斷）")],
+                tone="info",
+            )
+        if is_pipeline_running():
+            p_st = get_pipeline_state()
+            pct = int(round((p_st.overall_progress if p_st else 0.0) * 100))
+            _render_sidebar_status_box(
+                [("🚀", f"<strong>一鍵管線中</strong>（{pct}%｜關頁不中斷）")],
+                tone="info",
+            )
+        cloud_store = load_cloud_batch_store()
+        pending_cloud = [
+            j for j in cloud_store.jobs if (j.state in ACTIVE_BATCH_STATES or (j.state in DONE_SUCCESS_STATES and not j.results_downloaded))
+        ]
+        if pending_cloud:
+            _render_sidebar_status_box(
+                [("📦", f"<strong>雲端 Batch</strong>（{len(pending_cloud)} 批待檢視／領取）")],
                 tone="info",
             )
 
@@ -2202,12 +2289,30 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
             st.text_area("srt_preview", value=srt_text, height=300, label_visibility="collapsed")
 
 
-def _guess_original_video_for_proxy(proxy_path: Path) -> str:
-    """Match a proxy file back to its original high-res video (samples/ recursively + known session folders)."""
+def _guess_original_video_for_proxy(proxy_path: Path, extra_root_dir: str = "") -> str:
+    """Match a proxy file back to its original high-res video across manifest, custom root & samples/."""
+    # 1. Instant lookup from persistent multi-folder manifest (`workspace/media_manifest.json`)
+    from_manifest = lookup_original_for_proxy(proxy_path)
+    if from_manifest:
+        return from_manifest
+
     target_stem = _canonical_stem(proxy_path).lower()
     proxy_resolved = proxy_path.resolve()
 
-    # 1. Search workspace/samples recursively first
+    # 2. Check optional custom original root folder recursively (covers course/date subfolders)
+    if extra_root_dir.strip():
+        ext_root = clean_user_path(extra_root_dir)
+        if ext_root.is_dir():
+            for cand in ext_root.rglob("*"):
+                if (
+                    cand.is_file()
+                    and cand.suffix.lower() in VIDEO_EXTENSIONS
+                    and cand.resolve() != proxy_resolved
+                    and cand.stem.lower() == target_stem
+                ):
+                    return str(cand.resolve())
+
+    # 3. Search workspace/samples recursively
     if SAMPLES_DIR.is_dir():
         for cand in SAMPLES_DIR.rglob("*"):
             if (
@@ -2217,9 +2322,9 @@ def _guess_original_video_for_proxy(proxy_path: Path) -> str:
             ):
                 return str(cand.resolve())
 
-    # 2. Fallback: check any external source folders referenced in current session
+    # 4. Fallback: check any external source folders referenced in current session
     extra_dirs: list[Path] = []
-    for key in ("tab1_batch_dir", "tab2_batch_dir", "style_raw_ext_dir", "style_batch_raw_dir"):
+    for key in ("tab3_batch_orig_dir", "tab1_batch_dir", "tab2_batch_dir", "style_raw_ext_dir", "style_batch_raw_dir"):
         val = str(st.session_state.get(key, "") or "").strip()
         if val:
             d = clean_user_path(val)
@@ -2237,7 +2342,7 @@ def _guess_original_video_for_proxy(proxy_path: Path) -> str:
         if f_key in seen_dirs:
             continue
         seen_dirs.add(f_key)
-        for cand in list_video_files(folder):
+        for cand in list_video_files_recursive(folder):
             if cand.resolve() != proxy_resolved and cand.stem.lower() == target_stem:
                 return str(cand.resolve())
     return ""
@@ -2778,15 +2883,20 @@ def _batch_gemini_confirm_dialog(
     all_twd_high: float,
     new_twd_mid: float,
     max_concurrency: int = 1,
+    exec_mode_override: str = "",
 ) -> None:
     del all_twd_low, all_twd_high
-    tier_lbl = "Flex" if service_tier == "flex" else "Standard"
+    is_cloud_batch = exec_mode_override == "cloud_batch"
+    tier_lbl = "Batch" if is_cloud_batch else ("Flex" if service_tier == "flex" else "Standard")
     eff_conc = max(1, min(int(max_concurrency), total_count))
-    exec_lbl = (
-        f"背景執行（{eff_conc} 路並行）"
-        if (use_background and eff_conc > 1)
-        else ("背景執行" if use_background else "前台執行")
-    )
+    if is_cloud_batch:
+        exec_lbl = "雲端 Batch（送出後可關機）"
+    elif use_background and eff_conc > 1:
+        exec_lbl = f"背景執行（{eff_conc} 路並行）"
+    elif use_background:
+        exec_lbl = "背景執行"
+    else:
+        exec_lbl = "前台執行"
     new_count = total_count - existing_count
 
     st.warning("此操作將呼叫付費 Gemini API，送出後即開始計費，請確認以下資訊：")
@@ -2896,6 +3006,135 @@ def _render_live_batch_monitor() -> None:
                 pass
         st.info((state.current_message or "執行中...") + elapsed_suffix)
         _render_batch_job_table(state)
+
+
+def _render_cloud_batch_inbox(key_prefix: str, gem_ready: bool) -> None:
+    """Reusable Cloud Batch receiver panel showing all submitted `batches/...` jobs and 1-click collection."""
+    store = load_cloud_batch_store()
+    st.subheader("📬 Gemini 雲端 Batch 接收視窗")
+    if not store.jobs:
+        st.caption("目前尚無已送出的雲端 Batch 任務。送出任務後可關閉網頁或關機，稍後回到此視窗點「檢查並領取結果」。")
+        return
+
+    uncollected = [
+        j for j in store.jobs
+        if (j.state in ACTIVE_BATCH_STATES or (j.state in DONE_SUCCESS_STATES and not j.results_downloaded))
+    ]
+    top_c1, top_c2 = st.columns([2.6, 1.4], vertical_alignment="center")
+    top_c1.caption(
+        f"共 **{len(store.jobs)}** 筆雲端任務（待檢視／領取 **{len(uncollected)}** 筆｜以你的 API Key 驗證拉取，無公開連結）"
+    )
+    if top_c2.button(
+        "🔄 全部檢查進度並領取",
+        type="primary" if uncollected else "secondary",
+        use_container_width=True,
+        disabled=not (gem_ready and uncollected),
+        key=f"{key_prefix}_cb_refresh_all",
+    ):
+        with st.spinner("正在查詢雲端 Batch 進度並領取已完成結果..."):
+            ok_collect = 0
+            for j in uncollected:
+                try:
+                    updated = refresh_and_collect_cloud_batch_job(j.job_name)
+                    if updated.results_downloaded:
+                        ok_collect += 1
+                except Exception as exc:
+                    st.error(f"查詢 {j.display_name} 失敗：{exc}")
+            if ok_collect:
+                st.toast(f"已領取 {ok_collect} 批雲端結果並匯出 XML！", icon="📦")
+            else:
+                st.toast("已更新雲端排程狀態（尚在運算中，請稍後再檢查）。", icon="⏳")
+        st.rerun()
+
+    state_labels = {
+        "JOB_STATE_QUEUED": "⏳ 雲端排隊中",
+        "JOB_STATE_PENDING": "⏳ 雲端排隊中",
+        "JOB_STATE_RUNNING": "🔄 雲端運算中",
+        "JOB_STATE_SUCCEEDED": "✅ 雲端已完成",
+        "JOB_STATE_PARTIALLY_SUCCEEDED": "⚠️ 部分完成",
+        "JOB_STATE_FAILED": "❌ 失敗",
+        "JOB_STATE_CANCELLED": "🛑 已取消",
+        "JOB_STATE_EXPIRED": "⌛ 已過期",
+    }
+
+    for idx, job in enumerate(store.jobs):
+        st_txt = (
+            "📦 已領取完畢"
+            if job.results_downloaded
+            else state_labels.get(job.state, job.state)
+        )
+        hdr = (
+            f"{st_txt}｜{job.display_name}（`{short_model_tag(job.model)}`｜{len(job.items)} 支｜"
+            f"送出：{job.created_at[:16]}）"
+        )
+        with st.expander(hdr, expanded=(idx == 0 and not job.results_downloaded)):
+            st.caption(
+                f"任務 ID：`{job.job_name}` ｜ 模式：`{job.mode}` ｜ 最後更新：{job.updated_at[:16]}"
+                + (" ｜ 遠端暫存檔已清理" if job.remote_files_cleaned else "")
+            )
+            if job.error_message:
+                st.error(f"雲端訊息：{job.error_message}")
+
+            ac1, ac2, ac3, ac4 = st.columns([1.5, 1.1, 1.0, 0.9])
+            if not job.results_downloaded and job.state not in ("JOB_STATE_FAILED", "JOB_STATE_CANCELLED", "JOB_STATE_EXPIRED"):
+                if ac1.button(
+                    "🔄 檢查進度／領取結果",
+                    type="primary",
+                    use_container_width=True,
+                    disabled=not gem_ready,
+                    key=f"{key_prefix}_cb_poll_{job.job_name}",
+                ):
+                    pbar = st.progress(0.0)
+                    sbox = st.empty()
+
+                    def _cb_poll(r: float, m: str) -> None:
+                        pbar.progress(min(max(r, 0.0), 1.0))
+                        sbox.info(m)
+
+                    try:
+                        updated = refresh_and_collect_cloud_batch_job(job.job_name, progress_callback=_cb_poll)
+                        if updated.results_downloaded:
+                            st.toast(f"已領取 {updated.display_name} 全部結果並匯出 XML！", icon="📦")
+                        else:
+                            st.toast(f"目前狀態：{state_labels.get(updated.state, updated.state)}", icon="⏳")
+                        st.rerun()
+                    except Exception as exc:
+                        sbox.error(f"領取失敗：{exc}")
+            else:
+                ac1.button("📦 已領取", disabled=True, use_container_width=True, key=f"{key_prefix}_cb_done_{job.job_name}")
+
+            if ac2.button("📁 outputs 資料夾", use_container_width=True, key=f"{key_prefix}_cb_dir_{job.job_name}"):
+                _open_local_file(OUTPUTS_DIR)
+
+            if job.state in ACTIVE_BATCH_STATES:
+                if ac3.button("🛑 取消任務", use_container_width=True, disabled=not gem_ready, key=f"{key_prefix}_cb_cancel_{job.job_name}"):
+                    try:
+                        cancel_cloud_batch_job(job.job_name)
+                        st.toast("已取消雲端任務並清理遠端暫存檔", icon="🛑")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"取消失敗：{exc}")
+
+            with ac4.popover("🗑️ 移除", use_container_width=True):
+                if st.button("確認移除紀錄", type="primary", use_container_width=True, key=f"{key_prefix}_cb_del_{job.job_name}"):
+                    delete_cloud_batch_record(job.job_name)
+                    st.rerun()
+
+            rows = []
+            for it in job.items:
+                it_st = {"queued": "⏳ 雲端排程中", "done": "✅ 已領取", "error": "❌ 失敗"}.get(it.status, it.status)
+                rows.append(
+                    {
+                        "代理影片": it.video_name,
+                        "配對原片": Path(it.original_path).name,
+                        "狀態": it_st if not it.error_msg else f"❌ {it.error_msg[:40]}",
+                        "標記數": str(it.segments_count) if it.status == "done" else "-",
+                        "Tokens": f"{it.tokens:,}" if it.tokens else "-",
+                        "花費": f"NT${it.cost_twd:.2f}" if it.status == "done" else "-",
+                        "輸出 XML": it.xml_name,
+                    }
+                )
+            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
 
 def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
@@ -3019,6 +3258,21 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
         if not proxies:
             st.info(f"`{PROXIES_DIR}` 內尚無代理影片，請先於「FFmpeg 轉檔器」批次產生 Proxy。")
         else:
+            orig_root_dir = _render_folder_picker_row(
+                label="高畫質原片根資料夾（選填，遞迴掃描所有課程／日期子資料夾配對 Premiere XML）",
+                input_key="tab3_batch_orig_dir",
+                default_value="",
+                placeholder="若原片不在 workspace/samples/，點右側「📂 瀏覽」選取母資料夾自動配對",
+                show_rescan=False,
+            )
+            if orig_root_dir.strip():
+                idx_sig = f"indexed::{orig_root_dir.strip()}"
+                if st.session_state.get("_tab3_orig_dir_indexed") != idx_sig:
+                    n_added = register_folder_originals(orig_root_dir, recursive=True)
+                    st.session_state["_tab3_orig_dir_indexed"] = idx_sig
+                    if n_added > 0:
+                        st.toast(f"已索引 {n_added} 支原片路徑供 XML 配對", icon="📂")
+
             chosen_proxies = st.multiselect(
                 f"選擇要批次分析的代理影片（共 {len(proxies)} 檔，預設全選，可點 × 移除）：",
                 options=proxies,
@@ -3030,8 +3284,12 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
             cur_sel_model = str(st.session_state.get("tab3_model_a", GEMINI_MODEL_OPTIONS[0]))
             cur_sel_mode = str(st.session_state.get("tab3_mode_a", "agentic"))
             preview_rows = []
+            unmatched_orig_cnt = 0
             for pp in chosen_proxies:
-                orig_match = _guess_original_video_for_proxy(pp) or str(pp)
+                matched_orig = _guess_original_video_for_proxy(pp, extra_root_dir=orig_root_dir)
+                if not matched_orig:
+                    unmatched_orig_cnt += 1
+                orig_match = matched_orig or str(pp)
                 tr_match = _guess_subtitle_for_proxy(pp) if auto_attach_tr else None
                 batch_items.append((pp, orig_match, tr_match))
 
@@ -3046,14 +3304,23 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
                     else:
                         exec_status = f"📝 其他（{tag_str}）"
 
+                orig_disp = (
+                    f"{Path(matched_orig).parent.name}/{Path(matched_orig).name}"
+                    if matched_orig
+                    else "⚠️ 未找到原片（暫用 Proxy）"
+                )
                 preview_rows.append({
                     "代理影片": pp.name,
-                    "配對原片": Path(orig_match).name,
+                    "配對原片": orig_disp,
                     "配對字幕": tr_match.name if tr_match else "（無）",
                     "執行狀況": exec_status,
                 })
             if preview_rows:
                 st.dataframe(pd.DataFrame(preview_rows), use_container_width=True, hide_index=True)
+            if unmatched_orig_cnt > 0:
+                st.caption(
+                    f"💡 有 {unmatched_orig_cnt} 支尚未配對到高畫質原片；請於上方「高畫質原片根資料夾」點「📂 瀏覽」選取存放原片的母資料夾即可自動配對。"
+                )
 
         criteria_tip = html.escape(
             "• 系統固定產出：每支影片皆依時間軸輸出「三色標籤（綠保留／紅可刪／黃確認）＋中文判斷理由」。\n"
@@ -3153,14 +3420,15 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
                 max_value=5,
                 value=3,
                 step=1,
-                help="Flex 模式推薦 3 支同時排隊，總等待時間可縮短約 3 倍且不增加 Token 費用。",
+                help="多支同時排隊可縮短總等待時間且不增加 Token 費用。",
                 key="tab3_batch_concurrency",
             )
         with bx3:
             batch_norm_audio = st.checkbox(
-                "🔊 自動音量正規化（-16 LUFS＋防爆音壓峰）",
+                "音量正規化",
                 value=True,
                 disabled=not auto_export_xml,
+                help="以 EBU R128 (-16 LUFS) 計算增益並加入防爆音壓峰關鍵幀（-1.5 dBFS 上限）。",
                 key="tab3_batch_norm_audio",
             )
 
@@ -3310,11 +3578,9 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
             )
 
         can_batch = bool(gem_ready and len(batch_items) > 0 and not bg_running)
+        btn_suffix = ("｜Flex 半價" if use_flex else "") + ("｜背景執行" if will_use_bg else "")
         run_batch_gem = st.button(
-            f"🤖 開始批次 Gemini 分析（{len(batch_items)} 支影片"
-            + ("｜Flex 半價" if use_flex else "")
-            + ("｜背景執行" if will_use_bg else "")
-            + "）",
+            f"🤖 開始批次 Gemini 分析（{len(batch_items)} 支影片{btn_suffix}）",
             type="primary",
             use_container_width=True,
             disabled=not can_batch,
@@ -3328,8 +3594,6 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
                 for _, orig_p, _ in batch_items
             ]
             existing_cnt = sum(1 for f in existing_flags if f)
-            # Always require explicit paid-action double-confirmation when background mode is triggered
-            # or when duplicate records already exist.
             if will_use_bg or existing_cnt > 0:
                 est_all = estimate_analysis_cost(
                     durations_sec=durs,
@@ -3458,7 +3722,7 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
                     status_box.success(f"批次分析完成（共 {total} 支）！所有檔案皆已存入 `workspace/outputs/`。")
                     st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
-        # Persistent background batch job status panel (survives refresh / tab switch / browser reopen)
+        # Persistent background batch job status panel (Flex / Standard)
         bg_state = get_batch_state()
         if bg_state is not None:
             if bg_state.status == "running":
@@ -4221,15 +4485,360 @@ def _render_tab4_ab_and_style(env_status: dict[str, dict[str, object]]) -> None:
     _render_style_distiller_section(env_status)
 
 
+@st.dialog("⚠️ 確認啟動背景批次分析")
+def _pipeline_confirm_dialog(
+    total_count: int,
+    proxy_todo: int,
+    stt_todo: int,
+    total_min: float,
+    gemini_model: str,
+    gemini_mode: str,
+    est_twd_mid: float,
+) -> None:
+    st.warning("此操作將執行本機前製並送出付費 Gemini 雲端 Batch，送出後即開始計費，請確認以下資訊：")
+    st.markdown(
+        f"- **影片數量**：共 **{total_count}** 支（{total_min:.1f} 分）\n"
+        f"- **本機前製**：轉 Proxy {proxy_todo} 支｜轉錄校對 {stt_todo} 支\n"
+        f"- **雲端排程**：`{gemini_model}` ｜ `{gemini_mode}` ｜ **Batch**\n"
+        f"- **預估花費**：約 **NT${est_twd_mid:.2f}**"
+    )
+    c1, c2 = st.columns(2)
+    if c1.button("確認", type="primary", use_container_width=True, key="dlg_pipe_confirm"):
+        st.session_state["_pipe_confirmed"] = True
+        st.rerun()
+    if c2.button("取消", use_container_width=True, key="dlg_pipe_cancel"):
+        st.rerun()
+
+
+def _render_pipeline_table(state) -> None:
+    st_map = {
+        "pending": "⏳",
+        "running": "🔄",
+        "done": "✅",
+        "skipped": "⏭️ 已有",
+        "error": "❌",
+    }
+    rows = []
+    for it in state.items:
+        rows.append(
+            {
+                "來源資料夾": it.folder_label,
+                "原片檔名": it.video_name,
+                "1. Proxy": st_map.get(it.stage_proxy, it.stage_proxy),
+                "2. 轉錄校對": st_map.get(it.stage_stt, it.stage_stt),
+                "3. 雲端 Batch": st_map.get(it.stage_batch, it.stage_batch),
+                "說明": it.message,
+            }
+        )
+    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+
+@st.fragment(run_every="2s")
+def _render_live_pipeline_monitor() -> None:
+    state = get_pipeline_state()
+    if state is None:
+        return
+    if state.status != "running":
+        st.rerun(scope="app")
+        return
+
+    with st.container(border=True):
+        hc1, hc2 = st.columns([3.2, 1.1], vertical_alignment="center")
+        hc1.markdown(
+            f"**🚀 一鍵批次管線執行中**（共 **{state.total}** 支｜進度 **{state.overall_progress * 100:.0f}%**）"
+        )
+        if hc2.button(
+            "⏹️ 停止管線",
+            disabled=state.stop_requested,
+            use_container_width=True,
+            key="tab5_pipe_stop_btn",
+        ):
+            request_stop_pipeline()
+            st.rerun()
+        st.caption("🛡️ 伺服器背景執行中（已鎖定防休眠與防誤關）；送出雲端 Batch 後即可關機。")
+        st.progress(min(max(state.overall_progress, 0.0), 1.0))
+        st.info(state.current_message or "執行中...")
+        _render_pipeline_table(state)
+
+
+def _render_tab5_full_pipeline(env_status: dict[str, dict[str, object]]) -> None:
+    ff_ready = bool(env_status["ffmpeg"]["ready"])
+    nvenc_ok = bool(env_status["ffmpeg"].get("nvenc_available"))
+    oll_status = env_status["ollama"]
+    oll_ready = bool(oll_status["ready"])
+    oll_models = list(oll_status.get("models", []))
+    sv_ready = bool(env_status.get("sensevoice", {}).get("ready"))
+    gem_ready = bool(env_status["gemini"]["ready"])
+
+    st.subheader("1. 跨資料夾選取原始影片（支援不同課程／日期子資料夾）")
+    if "pipe_queue_paths" not in st.session_state:
+        st.session_state["pipe_queue_paths"] = []
+
+    q_paths: list[str] = [p for p in st.session_state["pipe_queue_paths"] if Path(p).is_file()]
+    st.session_state["pipe_queue_paths"] = q_paths
+
+    b1, b2, b3, b4 = st.columns([1.4, 1.2, 1.1, 0.9], vertical_alignment="center")
+    include_sub = b3.checkbox("遞迴含子資料夾", value=True, key="pipe_include_sub")
+    if b1.button("📂 加入資料夾（可重複累加）", use_container_width=True, key="pipe_add_folder_btn"):
+        picked_dir = _browse_folder_dialog(st.session_state.get("_pipe_last_dir", ""))
+        if picked_dir:
+            st.session_state["_pipe_last_dir"] = picked_dir
+            d_path = clean_user_path(picked_dir)
+            found = list_video_files_recursive(d_path) if include_sub else list_video_files(d_path)
+            found = [p for p in found if "_proxy_" not in p.stem.lower()]
+            existing_set = {str(Path(x).resolve()) for x in q_paths}
+            added = 0
+            for fp in found:
+                rp = str(fp.resolve())
+                if rp not in existing_set:
+                    q_paths.append(rp)
+                    existing_set.add(rp)
+                    added += 1
+            st.session_state["pipe_queue_paths"] = q_paths
+            st.toast(f"已從「{d_path.name}」加入 {added} 支原片（總計 {len(q_paths)} 支）", icon="📂")
+            st.rerun()
+
+    if b2.button("📄 加入個別檔案（多選）", use_container_width=True, key="pipe_add_files_btn"):
+        picked_files = _browse_files_dialog(st.session_state.get("_pipe_last_dir", ""))
+        if picked_files:
+            st.session_state["_pipe_last_dir"] = str(Path(picked_files[0]).parent)
+            existing_set = {str(Path(x).resolve()) for x in q_paths}
+            added = 0
+            for fp_s in picked_files:
+                fp = Path(fp_s)
+                if fp.is_file() and fp.suffix.lower() in VIDEO_EXTENSIONS:
+                    rp = str(fp.resolve())
+                    if rp not in existing_set:
+                        q_paths.append(rp)
+                        existing_set.add(rp)
+                        added += 1
+            st.session_state["pipe_queue_paths"] = q_paths
+            st.toast(f"已加入 {added} 支原片（總計 {len(q_paths)} 支）", icon="📄")
+            st.rerun()
+
+    if b4.button("🗑️ 清空佇列", use_container_width=True, disabled=len(q_paths) == 0, key="pipe_clear_q_btn"):
+        st.session_state["pipe_queue_paths"] = []
+        st.rerun()
+
+    if q_paths:
+        # Allow quick removal of individual clips while showing folder/filename clearly
+        keep_selected = st.multiselect(
+            f"已排入佇列的原片（共 {len(q_paths)} 支，可點 × 移除）：",
+            options=q_paths,
+            default=q_paths,
+            format_func=lambda s: f"{Path(s).parent.name}/{Path(s).name}",
+            key=f"pipe_q_ms_{len(q_paths)}",
+        )
+        if len(keep_selected) != len(q_paths):
+            st.session_state["pipe_queue_paths"] = keep_selected
+            st.rerun()
+
+    st.divider()
+    st.subheader("2. 批次管線參數（自動跳過已完成階段）")
+
+    # Balanced 2-band horizontal stage cards (avoids lopsided 3-column empty whitespace)
+    sv_txt = "✨ SenseVoice 已啟用" if sv_ready else "Whisper 單軌"
+    with st.container(border=True):
+        st.markdown(f"**① 本機前製（FFmpeg ＋ Whisper 轉錄與本地校對｜{sv_txt}）**")
+        l1, l2, l3, l4, l5 = st.columns([0.85, 0.95, 1.15, 1.15, 1.15], vertical_alignment="bottom")
+        with l1:
+            p_res = st.selectbox("Proxy 解析度", options=["480p", "720p"], index=0, key="pipe_proxy_res")
+        with l2:
+            p_nvenc = st.checkbox("NVENC GPU 加速", value=nvenc_ok, disabled=not nvenc_ok, key="pipe_nvenc")
+        with l3:
+            p_wh_model = st.selectbox("Whisper 模型", options=WHISPER_MODEL_OPTIONS, index=0, key="pipe_wh_model")
+        with l4:
+            if oll_ready and oll_models:
+                p_oll_model = st.selectbox("本地校對模型", options=oll_models, index=0, key="pipe_oll_model")
+                p_enable_oll = True
+            else:
+                p_oll_model = ""
+                p_enable_oll = False
+                st.selectbox("本地校對模型", options=["（Ollama 未連線）"], disabled=True, key="pipe_oll_empty")
+        with l5:
+            gl_store = load_glossary_store()
+            gl_cats = list(gl_store["categories"].keys())  # type: ignore[union-attr]
+            gl_active = str(gl_store["active_category"])
+            p_gl_cat = st.selectbox(
+                "專有名詞辭庫",
+                options=gl_cats,
+                index=gl_cats.index(gl_active) if gl_active in gl_cats else 0,
+                key="pipe_gl_cat",
+            )
+            p_gl_terms = load_local_glossary(p_gl_cat)
+
+    with st.container(border=True):
+        st.markdown("**② 雲端 Batch 分析 ＋ Premiere XML（50% 半價｜抗 503｜送出可關機）**")
+        g1, g2, g3 = st.columns([1.0, 1.1, 1.4], vertical_alignment="bottom")
+        with g1:
+            p_gem_model = st.selectbox("Gemini 模型", options=GEMINI_MODEL_OPTIONS, index=0, key="pipe_gem_model")
+        with g2:
+            p_gem_mode = st.selectbox(
+                "影片處理模式",
+                options=["agentic", "static_1fps", "static_2fps_reasoning"],
+                index=0,
+                format_func=lambda m: {
+                    "agentic": "Agentic 動態讀取",
+                    "static_1fps": "Static 1 FPS",
+                    "static_2fps_reasoning": "Static 2 FPS＋推理",
+                }[m],
+                key="pipe_gem_mode",
+            )
+        with g3:
+            all_tpls = _build_all_criteria_templates()
+            p_tpl_name = st.selectbox("套用剪輯風格", options=list(all_tpls.keys()), index=0, key="pipe_style_tpl")
+            p_criteria = all_tpls[p_tpl_name]
+
+        x1, x2, _ = st.columns([1.15, 0.85, 1.5], vertical_alignment="bottom")
+        with x1:
+            p_cut_choice = st.segmented_control(
+                "粗剪軌",
+                options=["無", "🟢 僅保留", "🟢+🟡"],
+                default="🟢+🟡",
+                key="pipe_cut_mode",
+            )
+            p_cut_mode: AutoCutMode = {
+                "無": "none",
+                "🟢 僅保留": "green",
+                "🟢+🟡": "green_yellow",
+            }.get(str(p_cut_choice or "🟢+🟡"), "green_yellow")  # type: ignore[assignment]
+        with x2:
+            p_norm_audio = st.checkbox(
+                "音量正規化",
+                value=True,
+                help="以 EBU R128 (-16 LUFS) 計算增益並加入防爆音壓峰關鍵幀（-1.5 dBFS 上限）。",
+                key="pipe_norm_audio",
+            )
+
+    # Show cross-folder status preview table + Batch 50% cost estimate
+    queued_videos = [Path(p) for p in q_paths]
+    proxy_todo = 0
+    stt_todo = 0
+    durs: list[float] = []
+    if queued_videos:
+        prev_rows = []
+        for orig_p in queued_videos:
+            durs.append(_cached_probe_duration(str(orig_p), orig_p.stat().st_mtime))
+            has_px = bool(find_existing_proxy_for_original(orig_p, p_res) and (AUDIO_DIR / f"{orig_p.stem}_16k_mono.wav").is_file())
+            if not has_px:
+                proxy_todo += 1
+            target_srt = (
+                (OUTPUTS_DIR / f"{orig_p.stem}_{sanitize_model_tag(p_oll_model)}.srt")
+                if (p_enable_oll and p_oll_model)
+                else (OUTPUTS_DIR / f"{orig_p.stem}.srt")
+            )
+            has_stt = target_srt.is_file()
+            if not has_stt:
+                stt_todo += 1
+            prev_models = _get_existing_analysis_models_for_video(orig_p)
+            if not prev_models:
+                gem_st = "🆕 尚未分析"
+            else:
+                tags = "、".join(dict.fromkeys(short_model_tag(m) for m, _ in prev_models))
+                gem_st = f"✅ 已分析（{tags}）" if (p_gem_model, p_gem_mode) in prev_models else f"📝 其他（{tags}）"
+            prev_rows.append(
+                {
+                    "來源資料夾": orig_p.parent.name,
+                    "原片檔名": orig_p.name,
+                    "Proxy＋WAV": "⏭️ 已有" if has_px else "⏳ 待轉檔",
+                    "轉錄校對": "⏭️ 已有" if has_stt else "⏳ 待執行",
+                    "Gemini 紀錄": gem_st,
+                }
+            )
+        st.dataframe(pd.DataFrame(prev_rows), use_container_width=True, hide_index=True)
+
+        _render_cost_estimate_box(
+            durs,
+            [(p_gem_model, p_gem_mode)],
+            "flex",  # Cloud Batch uses the exact same 50% discount rate as Flex
+            transcript_chars=int(sum(durs) * 7),
+        )
+
+    pipe_running = is_pipeline_running()
+    can_pipe = bool(ff_ready and gem_ready and queued_videos and not pipe_running)
+    if st.button(
+        f"📦 啟動背景批次分析（{len(queued_videos)} 支｜轉檔 → 轉錄校對 → 送出雲端 Batch 半價）",
+        type="primary",
+        use_container_width=True,
+        disabled=not can_pipe,
+        key="tab5_run_pipeline_btn",
+    ):
+        est_pipe = estimate_analysis_cost(
+            durations_sec=durs,
+            model=p_gem_model,
+            mode=p_gem_mode,  # type: ignore[arg-type]
+            service_tier="flex",
+            transcript_chars=int(sum(durs) * 7),
+        )
+        _pipeline_confirm_dialog(
+            total_count=len(queued_videos),
+            proxy_todo=proxy_todo,
+            stt_todo=stt_todo,
+            total_min=sum(durs) / 60.0,
+            gemini_model=p_gem_model,
+            gemini_mode=p_gem_mode,
+            est_twd_mid=float(est_pipe["effective_twd_mid"]),
+        )
+
+    if st.session_state.pop("_pipe_confirmed", False) and queued_videos and not pipe_running:
+        cuda_ok = bool(get_cuda_info().get("cuda_available"))
+        try:
+            start_full_pipeline_job(
+                original_videos=queued_videos,
+                proxy_resolution=p_res,  # type: ignore[arg-type]
+                use_nvenc=p_nvenc,
+                whisper_model=p_wh_model,
+                whisper_device="cuda" if cuda_ok else "cpu",
+                whisper_compute="float16" if cuda_ok else "int8",
+                glossary_terms=p_gl_terms,
+                ollama_model=p_oll_model,
+                enable_proofread=p_enable_oll,
+                gemini_model=p_gem_model,
+                gemini_mode=p_gem_mode,  # type: ignore[arg-type]
+                criteria=p_criteria,
+                auto_export_xml=True,
+                auto_cut_mode=p_cut_mode,
+                normalize_audio=p_norm_audio,
+            )
+            st.toast("一鍵批次管線已於背景啟動！", icon="🚀")
+            st.rerun()
+        except Exception as exc:
+            st.error(f"啟動管線失敗：{exc}")
+
+    p_state = get_pipeline_state()
+    if p_state is not None:
+        if p_state.status == "running":
+            _render_live_pipeline_monitor()
+        else:
+            with st.container(border=True):
+                pc1, pc2 = st.columns([3.5, 0.9], vertical_alignment="center")
+                p_badge = {"completed": "✅", "stopped": "⏹️", "failed": "❌"}.get(p_state.status, "📌")
+                pc1.markdown(f"**{p_badge} 最近一次一鍵管線紀錄**（{p_state.started_at[:16]}）")
+                if pc2.button("清除紀錄", use_container_width=True, key="tab5_pipe_clear_btn"):
+                    clear_pipeline_state()
+                    st.rerun()
+                if p_state.status == "completed":
+                    st.success(p_state.current_message)
+                elif p_state.status == "stopped":
+                    st.warning(p_state.current_message)
+                else:
+                    st.error(p_state.current_message)
+                _render_pipeline_table(p_state)
+
+    st.divider()
+    _render_cloud_batch_inbox("tab5", gem_ready)
+
+
 def main() -> None:
     _inject_ui_css()
     env_status = _render_sidebar()
 
-    tab1, tab2, tab3, tab4 = st.tabs(
+    tab1, tab2, tab3, tab4_batch, tab5_ab = st.tabs(
         [
             "🎬 FFmpeg 轉檔器",
             "📝 Whisper 轉錄器",
             "🤖 Gemini 剪輯助手",
+            "📦 背景批次分析",
             "⚖️ A/B 分析與風格萃取",
         ]
     )
@@ -4243,7 +4852,10 @@ def main() -> None:
     with tab3:
         _render_tab3_gemini(env_status)
 
-    with tab4:
+    with tab4_batch:
+        _render_tab5_full_pipeline(env_status)
+
+    with tab5_ab:
         _render_tab4_ab_and_style(env_status)
 
 

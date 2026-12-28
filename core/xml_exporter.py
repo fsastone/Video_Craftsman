@@ -412,8 +412,14 @@ def _add_file_definition(
     vid_el = ET.SubElement(media_el, "video")
     sc_v = ET.SubElement(vid_el, "samplecharacteristics")
     _add_rate(sc_v, timebase, is_ntsc)
-    ET.SubElement(sc_v, "width").text = str(info.width or 1920)
-    ET.SubElement(sc_v, "height").text = str(info.height or 1080)
+    # Write raw coded dimensions on <file> (Premiere FCP7 XML ignores MP4 Display Matrix rotation;
+    # upright orientation is applied explicitly via Basic Motion rotation filter on <clipitem>).
+    if abs(int(getattr(info, "rotation", 0) or 0)) % 180 == 90 and info.width and info.height:
+        file_w, file_h = info.height, info.width
+    else:
+        file_w, file_h = info.width or 1920, info.height or 1080
+    ET.SubElement(sc_v, "width").text = str(file_w)
+    ET.SubElement(sc_v, "height").text = str(file_h)
     ET.SubElement(sc_v, "anamorphic").text = "FALSE"
     ET.SubElement(sc_v, "pixelaspectratio").text = "square"
     ET.SubElement(sc_v, "fielddominance").text = "none"
@@ -424,6 +430,40 @@ def _add_file_definition(
         ET.SubElement(sc_a, "depth").text = "16"
         ET.SubElement(sc_a, "samplerate").text = str(info.audio_sample_rate or 48000)
         ET.SubElement(aud_el, "channelcount").text = str(info.audio_channels or 2)
+
+
+def _add_video_rotation_filter(v_clip: ET.Element, info: MediaInfo) -> None:
+    """Attach FCP7 Basic Motion rotation so Premiere Pro displays Display-Matrix-rotated phone clips upright."""
+    rot = int(getattr(info, "rotation", 0) or 0) % 360
+    if rot == 0:
+        return
+    # MP4 Display Matrix rotation is CCW (e.g. -90 == 270 -> rotate +90 CW).
+    # Premiere Pro Motion > Rotation is CW positive.
+    premiere_rot = (-rot) % 360
+    if premiere_rot > 180:
+        premiere_rot -= 360
+
+    flt = ET.SubElement(v_clip, "filter")
+    eff = ET.SubElement(flt, "effect")
+    ET.SubElement(eff, "name").text = "Basic Motion"
+    ET.SubElement(eff, "effectid").text = "basic"
+    ET.SubElement(eff, "effectcategory").text = "motion"
+    ET.SubElement(eff, "effecttype").text = "motion"
+    ET.SubElement(eff, "mediatype").text = "video"
+
+    p_scale = ET.SubElement(eff, "parameter")
+    ET.SubElement(p_scale, "name").text = "Scale"
+    ET.SubElement(p_scale, "parameterid").text = "scale"
+    ET.SubElement(p_scale, "valuemin").text = "0"
+    ET.SubElement(p_scale, "valuemax").text = "1000"
+    ET.SubElement(p_scale, "value").text = "100"
+
+    p_rot = ET.SubElement(eff, "parameter")
+    ET.SubElement(p_rot, "name").text = "Rotation"
+    ET.SubElement(p_rot, "parameterid").text = "rotation"
+    ET.SubElement(p_rot, "valuemin").text = "-8640"
+    ET.SubElement(p_rot, "valuemax").text = "8640"
+    ET.SubElement(p_rot, "value").text = str(premiere_rot)
 
 
 def _add_links(clipitem: ET.Element, group_ids: list[tuple[str, str, int, int]]) -> None:
@@ -491,6 +531,7 @@ def _build_full_marker_sequence(
     ET.SubElement(v_clip, "in").text = "0"
     ET.SubElement(v_clip, "out").text = str(total_frames)
     _add_file_definition(v_clip, file_id, info, timebase, is_ntsc, total_frames)
+    _add_video_rotation_filter(v_clip, info)
     if len(link_group) > 1:
         _add_links(v_clip, link_group)
 
@@ -643,6 +684,7 @@ def _build_auto_cut_sequence(
         ET.SubElement(v_clip, "in").text = str(src_in)
         ET.SubElement(v_clip, "out").text = str(src_out)
         ET.SubElement(v_clip, "file", id=file_id)
+        _add_video_rotation_filter(v_clip, info)
         if len(link_group) > 1:
             _add_links(v_clip, link_group)
 

@@ -31,6 +31,7 @@ from core.config import (
     ensure_workspace_dirs,
     get_ffmpeg_path,
     get_ffprobe_path,
+    register_proxy_source,
 )
 
 ProgressCallback = Callable[[float, str], None]
@@ -454,6 +455,7 @@ def create_proxy(
                 progress_callback=progress_callback,
                 stage_label=f"產生 {resolution} Proxy (CUDA 全 GPU 加速)",
             )
+            register_proxy_source(dst, src)
             return dst
         except FFmpegError:
             # Fallback to CPU decode + NVENC encode for exotic pixel formats unsupported by NVDEC
@@ -474,6 +476,7 @@ def create_proxy(
                 progress_callback=progress_callback,
                 stage_label=f"產生 {resolution} Proxy (NVENC 相容模式)",
             )
+            register_proxy_source(dst, src)
             return dst
 
     scale_vf = _scale_filter_for_height(target_h)
@@ -507,6 +510,7 @@ def create_proxy(
         progress_callback=progress_callback,
         stage_label=f"產生 {resolution} Proxy (CPU libx264)",
     )
+    register_proxy_source(dst, src)
     return dst
 
 

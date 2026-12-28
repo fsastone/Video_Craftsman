@@ -23,6 +23,7 @@ AUDIO_DIR = WORKSPACE_DIR / "audio"
 OUTPUTS_DIR = WORKSPACE_DIR / "outputs"
 GLOSSARY_FILE = WORKSPACE_DIR / "glossary.json"
 STYLE_PROFILES_FILE = WORKSPACE_DIR / "style_profiles.json"
+MEDIA_MANIFEST_FILE = WORKSPACE_DIR / "media_manifest.json"
 DEFAULT_GLOSSARY_CATEGORY = "預設辭庫"
 
 VIDEO_EXTENSIONS: tuple[str, ...] = (
@@ -116,6 +117,108 @@ def save_local_glossary(terms: list[str], category: Optional[str] = None) -> Pat
     target = (category or str(store["active_category"])).strip() or DEFAULT_GLOSSARY_CATEGORY
     cats[target] = list(dict.fromkeys(t.strip() for t in terms if t.strip()))
     return save_glossary_store(target, cats)
+
+
+def load_media_manifest() -> dict[str, str]:
+    """Load persistent proxy-name/stem -> original high-res absolute path mapping (gitignored)."""
+    if not MEDIA_MANIFEST_FILE.is_file():
+        return {}
+    try:
+        import json
+
+        data = json.loads(MEDIA_MANIFEST_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {str(k): str(v) for k, v in data.items() if k and v}
+    except Exception:
+        pass
+    return {}
+
+
+def register_proxy_source(proxy_path: str | Path, original_path: str | Path) -> None:
+    """Record the original high-res video path for a generated proxy so Premiere XML always links back."""
+    import json
+    import re
+
+    orig = clean_user_path(str(original_path)).resolve()
+    prox = clean_user_path(str(proxy_path)).resolve()
+    if not orig.is_file() or orig == prox:
+        return
+    ensure_workspace_dirs()
+    manifest = load_media_manifest()
+    stem = re.sub(r"_proxy(?:_\d+p)?$", "", prox.stem, flags=re.IGNORECASE).lower()
+    manifest[prox.name.lower()] = str(orig)
+    manifest[stem] = str(orig)
+    try:
+        tmp = MEDIA_MANIFEST_FILE.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        tmp.replace(MEDIA_MANIFEST_FILE)
+    except Exception:
+        pass
+
+
+def register_folder_originals(folder_path: str | Path, recursive: bool = True) -> int:
+    """Index all original videos in a folder (optionally recursively) into the local manifest."""
+    import json
+
+    root = clean_user_path(str(folder_path))
+    if not root.is_dir():
+        return 0
+    ensure_workspace_dirs()
+    manifest = load_media_manifest()
+    added = 0
+    iterator = root.rglob("*") if recursive else root.iterdir()
+    for cand in iterator:
+        if not cand.is_file() or cand.suffix.lower() not in VIDEO_EXTENSIONS:
+            continue
+        if "_proxy_" in cand.stem.lower():
+            continue
+        resolved = str(cand.resolve())
+        key = cand.stem.lower()
+        if manifest.get(key) != resolved:
+            manifest[key] = resolved
+            added += 1
+    if added > 0:
+        try:
+            tmp = MEDIA_MANIFEST_FILE.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            tmp.replace(MEDIA_MANIFEST_FILE)
+        except Exception:
+            pass
+    return added
+
+
+def lookup_original_for_proxy(proxy_path: str | Path) -> str:
+    """Look up the registered original high-res video path for a proxy if it still exists on disk."""
+    import re
+
+    prox = clean_user_path(str(proxy_path))
+    manifest = load_media_manifest()
+    stem = re.sub(r"_proxy(?:_\d+p)?$", "", prox.stem, flags=re.IGNORECASE).lower()
+    for key in (prox.name.lower(), stem):
+        cand = manifest.get(key, "")
+        if cand and Path(cand).is_file():
+            return cand
+    return ""
+
+
+def list_video_files_recursive(directory: Path) -> list[Path]:
+    """Return sorted list of video files across a directory and all its subdirectories."""
+    if not directory.exists() or not directory.is_dir():
+        return []
+    return sorted(
+        (
+            p
+            for p in directory.rglob("*")
+            if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS
+        ),
+        key=lambda p: (str(p.parent).lower(), p.name.lower()),
+    )
 
 DEFAULT_PROXY_RESOLUTION = "480p"
 DEFAULT_PROXY_BITRATE_MBPS = 1.0
