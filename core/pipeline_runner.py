@@ -27,12 +27,14 @@ from core.config import (
     check_sensevoice_status,
     ensure_workspace_dirs,
     register_proxy_source,
+    resolve_batch_subdirs,
 )
 from core.ffmpeg_tools import create_proxy, extract_whisper_audio
 from core.gemini_analyzer import AnalysisMode, EditingCriteria
-from core.gemini_batch_api import submit_cloud_batch_job
+from core.gemini_batch_api import BatchSubmissionCancelled, submit_cloud_batch_job
 from core.whisper_engine import (
     TranscriptResult,
+    build_initial_prompt,
     export_transcript_outputs,
     proofread_with_ollama,
     sanitize_model_tag,
@@ -161,27 +163,78 @@ def clear_pipeline_state() -> None:
 
 
 def find_existing_proxy_for_original(orig: Path, resolution: str = "480p") -> Optional[Path]:
-    cand = PROXIES_DIR / f"{orig.stem}_proxy_{resolution}.mp4"
-    if cand.is_file():
-        return cand
-    for alt in PROXIES_DIR.glob(f"{orig.stem}_proxy_*.mp4"):
-        if alt.is_file():
-            return alt
+    bdirs = resolve_batch_subdirs(orig, create=False, register=False)
+    search_dirs = [bdirs.proxies]
+    if bdirs.proxies != PROXIES_DIR:
+        search_dirs.append(PROXIES_DIR)
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        cand = d / f"{orig.stem}_proxy_{resolution}.mp4"
+        if cand.is_file():
+            return cand
+        for alt in d.glob(f"{orig.stem}_proxy_*.mp4"):
+            if alt.is_file():
+                return alt
+    return None
+
+
+def find_existing_wav_for_original(orig: Path) -> Optional[Path]:
+    bdirs = resolve_batch_subdirs(orig, create=False, register=False)
+    search_dirs = [bdirs.audio]
+    if bdirs.audio != AUDIO_DIR:
+        search_dirs.append(AUDIO_DIR)
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        cand = d / f"{orig.stem}_16k_mono.wav"
+        if cand.is_file():
+            return cand
+    return None
+
+
+def find_exact_srt_for_original(
+    orig: Path,
+    ollama_model: str = "",
+    enable_proofread: bool = True,
+) -> Optional[Path]:
+    bdirs = resolve_batch_subdirs(orig, create=False, register=False)
+    search_dirs = [bdirs.transcripts]
+    if bdirs.transcripts != OUTPUTS_DIR:
+        search_dirs.append(OUTPUTS_DIR)
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        if enable_proofread and ollama_model:
+            pr = d / f"{orig.stem}_{sanitize_model_tag(ollama_model)}.srt"
+            if pr.is_file():
+                return pr
+        else:
+            raw = d / f"{orig.stem}.srt"
+            if raw.is_file():
+                return raw
     return None
 
 
 def find_existing_srt_for_original(orig: Path, ollama_model: str = "") -> Optional[Path]:
-    if ollama_model:
-        tag = sanitize_model_tag(ollama_model)
-        pr = OUTPUTS_DIR / f"{orig.stem}_{tag}.srt"
-        if pr.is_file():
-            return pr
-    for cand in sorted(OUTPUTS_DIR.glob(f"{orig.stem}_*.srt"), key=lambda p: p.stat().st_mtime, reverse=True):
-        if cand.is_file():
-            return cand
-    raw = OUTPUTS_DIR / f"{orig.stem}.srt"
-    if raw.is_file():
-        return raw
+    bdirs = resolve_batch_subdirs(orig, create=False, register=False)
+    search_dirs = [bdirs.transcripts]
+    if bdirs.transcripts != OUTPUTS_DIR:
+        search_dirs.append(OUTPUTS_DIR)
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        if ollama_model:
+            tag = sanitize_model_tag(ollama_model)
+            pr = d / f"{orig.stem}_{tag}.srt"
+            if pr.is_file():
+                return pr
+        for cand in sorted(d.glob(f"{orig.stem}_*.srt"), key=lambda p: p.stat().st_mtime, reverse=True):
+            if cand.is_file():
+                return cand
+        raw = d / f"{orig.stem}.srt"
+        if raw.is_file():
+            return raw
     return None
 
 
@@ -256,9 +309,14 @@ def start_full_pipeline_job(
                         orig_p = Path(state.items[idx].original_path)
                         v_name = state.items[idx].video_name
 
-                    # Stage 1: Proxy + WAV
+                    # Stage 1: Proxy + WAV (auto-routed to workspace/batches/<folder>/proxies for external folders)
+                    bdirs = resolve_batch_subdirs(orig_p, create=False, register=True)
                     proxy_p = find_existing_proxy_for_original(orig_p, proxy_resolution)
-                    wav_p = AUDIO_DIR / f"{orig_p.stem}_16k_mono.wav"
+                    wav_p = bdirs.audio / f"{orig_p.stem}_16k_mono.wav"
+                    if not wav_p.is_file() and bdirs.audio != AUDIO_DIR:
+                        legacy_wav = AUDIO_DIR / f"{orig_p.stem}_16k_mono.wav"
+                        if legacy_wav.is_file():
+                            wav_p = legacy_wav
                     try:
                         if proxy_p and proxy_p.is_file() and wav_p.is_file():
                             register_proxy_source(proxy_p, orig_p)
@@ -275,8 +333,10 @@ def start_full_pipeline_job(
                                 state.current_message = f"[{idx + 1}/{total}] 階段 1/3 FFmpeg 轉檔：{v_name}"
                                 _persist_unlocked(state)
                             if not (proxy_p and proxy_p.is_file()):
+                                target_proxy = bdirs.proxies / f"{orig_p.stem}_proxy_{proxy_resolution}.mp4"
                                 proxy_p = create_proxy(
                                     orig_p,
+                                    output_path=target_proxy,
                                     resolution=proxy_resolution,
                                     video_bitrate_mbps=proxy_bitrate_mbps,
                                     use_nvenc=use_nvenc,
@@ -284,7 +344,8 @@ def start_full_pipeline_job(
                             else:
                                 register_proxy_source(proxy_p, orig_p)
                             if not wav_p.is_file():
-                                wav_p = extract_whisper_audio(orig_p)
+                                target_wav = bdirs.audio / f"{orig_p.stem}_16k_mono.wav"
+                                wav_p = extract_whisper_audio(orig_p, output_path=target_wav)
                             with _PIPE_LOCK:
                                 state.items[idx].stage_proxy = "done"
                                 state.items[idx].proxy_path = str(proxy_p)
@@ -310,14 +371,18 @@ def start_full_pipeline_job(
 
                     # Stage 2: Whisper + optional Ollama proofreading
                     existing_srt: Optional[Path] = None
-                    if enable_proofread and ollama_model:
-                        pr_cand = OUTPUTS_DIR / f"{orig_p.stem}_{sanitize_model_tag(ollama_model)}.srt"
-                        if pr_cand.is_file():
-                            existing_srt = pr_cand
-                    else:
-                        raw_cand = OUTPUTS_DIR / f"{orig_p.stem}.srt"
-                        if raw_cand.is_file():
-                            existing_srt = raw_cand
+                    tr_search_dirs = [bdirs.transcripts] + ([OUTPUTS_DIR] if bdirs.transcripts != OUTPUTS_DIR else [])
+                    for td in tr_search_dirs:
+                        if enable_proofread and ollama_model:
+                            pr_cand = td / f"{orig_p.stem}_{sanitize_model_tag(ollama_model)}.srt"
+                            if pr_cand.is_file():
+                                existing_srt = pr_cand
+                                break
+                        else:
+                            raw_cand = td / f"{orig_p.stem}.srt"
+                            if raw_cand.is_file():
+                                existing_srt = raw_cand
+                                break
 
                     final_srt: Optional[Path] = existing_srt
                     try:
@@ -335,26 +400,41 @@ def start_full_pipeline_job(
                                 state.current_message = f"[{idx + 1}/{total}] 階段 2/3 語音轉錄與校對：{v_name}"
                                 _persist_unlocked(state)
 
-                            tr_json = OUTPUTS_DIR / f"{orig_p.stem}_transcript.json"
                             tr_res: Optional[TranscriptResult] = None
-                            if tr_json.is_file():
-                                try:
-                                    tr_res = TranscriptResult.model_validate_json(
-                                        tr_json.read_text(encoding="utf-8")
-                                    )
-                                except Exception:
-                                    tr_res = None
+                            for td in tr_search_dirs:
+                                tr_json = td / f"{orig_p.stem}_transcript.json"
+                                if tr_json.is_file():
+                                    try:
+                                        tr_res = TranscriptResult.model_validate_json(
+                                            tr_json.read_text(encoding="utf-8")
+                                        )
+                                        break
+                                    except Exception:
+                                        tr_res = None
 
                             if tr_res is None:
+                                def _stt_cb(ratio: float, msg: str, _i: int = idx, _vn: str = v_name) -> None:
+                                    with _PIPE_LOCK:
+                                        state.items[_i].message = msg
+                                        state.current_message = f"[{_i + 1}/{total}] 階段 2/3 {_vn} — {msg}"
+                                        state.overall_progress = ((_i + 0.35 + ratio * 0.35) / total) * 0.72
+
                                 tr_res = transcribe_media(
-                                    audio_or_video_path=wav_p,
-                                    model_size=whisper_model,
+                                    input_path=wav_p,
+                                    model_name=whisper_model,
                                     device=whisper_device,
                                     compute_type=whisper_compute,
-                                    glossary_terms=terms_list,
+                                    initial_prompt=build_initial_prompt(terms_list),
+                                    progress_callback=_stt_cb,
                                 )
 
                             if enable_proofread and ollama_model:
+                                def _po_cb(ratio: float, msg: str, _i: int = idx, _vn: str = v_name) -> None:
+                                    with _PIPE_LOCK:
+                                        state.items[_i].message = msg
+                                        state.current_message = f"[{_i + 1}/{total}] 階段 2/3 {_vn} — {msg}"
+                                        state.overall_progress = ((_i + 0.70 + ratio * 0.25) / total) * 0.72
+
                                 with _PIPE_LOCK:
                                     state.items[idx].message = f"Ollama ({ollama_model}) 校對中..."
                                     state.current_message = f"[{idx + 1}/{total}] 階段 2/3 本地校對 ({ollama_model})：{v_name}"
@@ -367,13 +447,18 @@ def start_full_pipeline_job(
                                     remove_stutter=remove_stutter,
                                     audio_path=tr_res.audio_path,
                                     use_dual_ear=use_dual_ear,
+                                    progress_callback=_po_cb,
                                 )
 
                             exported = export_transcript_outputs(
                                 tr_res,
+                                output_dir=bdirs.transcripts,
                                 max_chars_per_line=max_chars_per_line,
                             )
-                            final_srt = exported.get("proofread_srt") or exported.get("srt")
+                            final_srt = (
+                                (exported.get(f"model_srt::{ollama_model}") if ollama_model else None)
+                                or exported.get("srt")
+                            )
                             with _PIPE_LOCK:
                                 state.items[idx].stage_stt = "done"
                                 state.items[idx].srt_path = str(final_srt) if final_srt else ""
@@ -383,12 +468,14 @@ def start_full_pipeline_job(
                     except Exception as exc:
                         with _PIPE_LOCK:
                             state.items[idx].stage_stt = "error"
-                            state.items[idx].message = f"轉錄/校對失敗（仍繼續送出影片）：{exc}"
+                            state.items[idx].stage_batch = "skipped"
+                            state.items[idx].message = f"轉錄/校對失敗（未送出 Batch）：{exc}"
                             _persist_unlocked(state)
+                        continue
 
                     ready_for_batch.append((idx, proxy_p, str(orig_p), final_srt))
 
-                # ── Phase 3: Submit ONE Gemini Cloud Batch job (50% off, anti-503) ──
+                # ── Phase 3: Strict gate — ALL local tasks must succeed before paid Cloud Batch ──
                 with _PIPE_LOCK:
                     if state.stop_requested:
                         state.status = "stopped"
@@ -397,11 +484,18 @@ def start_full_pipeline_job(
                         _persist_unlocked(state)
                         return
 
-                if not ready_for_batch:
+                failed_local_cnt = total - len(ready_for_batch)
+                if failed_local_cnt > 0 or not ready_for_batch:
                     with _PIPE_LOCK:
+                        for i_idx, _, _, _ in ready_for_batch:
+                            state.items[i_idx].stage_batch = "skipped"
+                            state.items[i_idx].message = "同批有項目本機失敗，已攔截未送出 Batch（零花費）"
                         state.status = "failed"
                         state.finished_at = datetime.now().isoformat(timespec="seconds")
-                        state.current_message = "所有影片於前製階段皆失敗，未送出雲端 Batch。"
+                        state.current_message = (
+                            f"🛑 本機前製有 {failed_local_cnt}/{total} 支失敗，已自動攔截雲端 Batch 送出（NT$0 花費）。"
+                            "請修正失敗項目後重跑（已完成的 Proxy 與字幕會自動跳過）。"
+                        )
                         _persist_unlocked(state)
                     return
 
@@ -417,27 +511,43 @@ def start_full_pipeline_job(
                         state.overall_progress = min(0.99, 0.72 + ratio * 0.27)
                         state.current_message = f"階段 3/3：{msg}"
 
-                batch_rec = submit_cloud_batch_job(
-                    items=[(pp, op, sp) for _, pp, op, sp in ready_for_batch],
-                    model=gemini_model,
-                    mode=gemini_mode,
-                    criteria=crit_obj,
-                    auto_export_xml=auto_export_xml,
-                    auto_cut_mode=auto_cut_mode,
-                    normalize_audio=normalize_audio,
-                    progress_callback=_batch_cb,
-                )
+                def _check_stop() -> bool:
+                    with _PIPE_LOCK:
+                        return bool(state.stop_requested)
+
+                try:
+                    batch_rec = submit_cloud_batch_job(
+                        items=[(pp, op, sp) for _, pp, op, sp in ready_for_batch],
+                        model=gemini_model,
+                        mode=gemini_mode,
+                        criteria=crit_obj,
+                        auto_export_xml=auto_export_xml,
+                        auto_cut_mode=auto_cut_mode,
+                        normalize_audio=normalize_audio,
+                        progress_callback=_batch_cb,
+                        should_stop=_check_stop,
+                    )
+                except BatchSubmissionCancelled as cancel_exc:
+                    with _PIPE_LOCK:
+                        for i_idx, _, _, _ in ready_for_batch:
+                            state.items[i_idx].stage_batch = "skipped"
+                            state.items[i_idx].message = "已取消送出（零雲端計費）"
+                        state.status = "stopped"
+                        state.finished_at = datetime.now().isoformat(timespec="seconds")
+                        state.current_message = str(cancel_exc)
+                        _persist_unlocked(state)
+                    return
 
                 with _PIPE_LOCK:
                     for i_idx, _, _, _ in ready_for_batch:
                         state.items[i_idx].stage_batch = "done"
-                        state.items[i_idx].message = f"已送出雲端 Batch（{batch_rec.job_name}）"
+                        state.items[i_idx].message = "已送出雲端 Batch"
                     state.submitted_batch_job_name = batch_rec.job_name
                     state.status = "completed"
                     state.overall_progress = 1.0
                     state.finished_at = datetime.now().isoformat(timespec="seconds")
                     state.current_message = (
-                        f"🎉 一鍵管線完成！已將 {len(ready_for_batch)} 支影片送出 Gemini 雲端 Batch（{batch_rec.job_name}），"
+                        f"🎉 一鍵管線完成！已將 {len(ready_for_batch)} 支影片送出 Gemini 雲端 Batch，"
                         "現在可以關閉網頁或電腦，稍後於下方「雲端 Batch 接收視窗」領取全部 JSON 與 Premiere XML！"
                     )
                     _persist_unlocked(state)

@@ -19,7 +19,7 @@ from typing import Callable, Optional
 from google.genai import types
 from pydantic import BaseModel, Field
 
-from core.config import OUTPUTS_DIR, clean_user_path, ensure_workspace_dirs
+from core.config import OUTPUTS_DIR, clean_user_path, ensure_workspace_dirs, resolve_batch_subdirs
 from core.ffmpeg_tools import probe_media
 from core.gemini_analyzer import (
     USD_TO_TWD,
@@ -198,6 +198,10 @@ def _build_video_part(file_ref: types.File, mode: AnalysisMode) -> tuple[types.P
     )
 
 
+class BatchSubmissionCancelled(GeminiAnalyzerError):
+    """Raised when a user cancels Cloud Batch submission before `client.batches.create`."""
+
+
 def submit_cloud_batch_job(
     items: list[tuple[Path, str, Optional[Path]]],
     model: str,
@@ -209,6 +213,7 @@ def submit_cloud_batch_job(
     display_name: str = "",
     api_key: Optional[str] = None,
     progress_callback: Optional[ProgressCallback] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
 ) -> CloudBatchJobRecord:
     """Upload all proxies via File API and submit ONE async Gemini Cloud Batch job (50% off)."""
     if not items:
@@ -226,6 +231,8 @@ def submit_cloud_batch_job(
 
     try:
         for idx, (proxy_p, orig_p, srt_p) in enumerate(items):
+            if should_stop and should_stop():
+                raise BatchSubmissionCancelled("使用者已於上傳階段取消送出（已自動清理遠端暫存檔，零雲端計費）。")
             p_path = clean_user_path(str(proxy_p)).resolve()
             o_path = clean_user_path(str(orig_p)).resolve()
             if not p_path.is_file():
@@ -308,6 +315,9 @@ def submit_cloud_batch_job(
                 )
             )
 
+        if should_stop and should_stop():
+            raise BatchSubmissionCancelled("使用者已於建立 Batch 前取消送出（已自動清理遠端暫存檔，零雲端計費）。")
+
         if progress_callback:
             progress_callback(0.90, f"全部 {total} 支上傳完成，正在建立 Gemini 雲端 Batch 任務...")
 
@@ -340,7 +350,7 @@ def submit_cloud_batch_job(
         )
         upsert_cloud_batch_record(record)
         if progress_callback:
-            progress_callback(1.0, f"雲端 Batch 任務已送出（{record.job_name}），現可安全關閉網頁或電腦！")
+            progress_callback(1.0, "雲端 Batch 任務已送出，現可安全關閉網頁或電腦！")
         return record
     except Exception as exc:
         # Clean up uploaded files if batch creation failed before submission
@@ -481,12 +491,14 @@ def refresh_and_collect_cloud_batch_job(
                     token_usage=usage,
                     estimated_cost_usd=actual_usd,
                 )
-                saved_json = save_analysis_run(run)
+                bdirs = resolve_batch_subdirs(item.original_path or item.proxy_path, create=False, register=True)
+                bdirs.xml.mkdir(parents=True, exist_ok=True)
+                saved_json = save_analysis_run(run, output_dir=bdirs.xml)
                 xml_name = "—"
                 if record.auto_export_xml:
                     orig_p = Path(item.original_path)
                     target_vid = orig_p if orig_p.is_file() else Path(item.proxy_path)
-                    out_xml = OUTPUTS_DIR / f"{target_vid.stem}_{run.run_id}.xml"
+                    out_xml = bdirs.xml / f"{target_vid.stem}_{run.run_id}.xml"
                     export_premiere_xml(
                         original_video_path=target_vid,
                         segments=run.segments,
@@ -495,7 +507,7 @@ def refresh_and_collect_cloud_batch_job(
                         model_name=run.model,
                         normalize_audio=record.normalize_audio,
                     )
-                    xml_name = out_xml.name
+                    xml_name = f"{bdirs.batch_key}/xml/{out_xml.name}" if bdirs.batch_key else out_xml.name
 
                 item.status = "done"
                 item.segments_count = len(segments)

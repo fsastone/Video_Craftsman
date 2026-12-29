@@ -5,10 +5,12 @@ from __future__ import annotations
 import importlib.metadata
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import requests
 from dotenv import load_dotenv
@@ -21,10 +23,23 @@ SAMPLES_DIR = WORKSPACE_DIR / "samples"
 PROXIES_DIR = WORKSPACE_DIR / "proxies"
 AUDIO_DIR = WORKSPACE_DIR / "audio"
 OUTPUTS_DIR = WORKSPACE_DIR / "outputs"
+BATCHES_DIR = WORKSPACE_DIR / "batches"
 GLOSSARY_FILE = WORKSPACE_DIR / "glossary.json"
 STYLE_PROFILES_FILE = WORKSPACE_DIR / "style_profiles.json"
 MEDIA_MANIFEST_FILE = WORKSPACE_DIR / "media_manifest.json"
+BATCH_FOLDERS_REGISTRY_FILE = BATCHES_DIR / "_folder_registry.json"
 DEFAULT_GLOSSARY_CATEGORY = "預設辭庫"
+
+_BATCH_REG_LOCK = threading.Lock()
+
+
+class BatchOutputDirs(NamedTuple):
+    batch_key: Optional[str]
+    root: Path
+    proxies: Path
+    audio: Path
+    transcripts: Path
+    xml: Path
 
 VIDEO_EXTENSIONS: tuple[str, ...] = (
     ".mp4",
@@ -219,6 +234,160 @@ def list_video_files_recursive(directory: Path) -> list[Path]:
         ),
         key=lambda p: (str(p.parent).lower(), p.name.lower()),
     )
+
+
+def _is_relative_to(child: Path, parent: Path) -> bool:
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def is_inside_workspace(path: str | Path) -> bool:
+    """Return True if path resides inside the default local workspace directory."""
+    p = clean_user_path(str(path))
+    return _is_relative_to(p, WORKSPACE_DIR)
+
+
+def _sanitize_batch_folder_name(raw_name: str) -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", raw_name.strip())
+    cleaned = re.sub(r"\s+", "_", cleaned).strip(" .")
+    return cleaned or "batch"
+
+
+def _load_batch_registry_unlocked() -> dict[str, dict[str, str]]:
+    import json
+
+    if not BATCH_FOLDERS_REGISTRY_FILE.is_file():
+        return {"by_source": {}, "by_key": {}}
+    try:
+        data = json.loads(BATCH_FOLDERS_REGISTRY_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            by_source = data.get("by_source", {})
+            by_key = data.get("by_key", {})
+            if isinstance(by_source, dict) and isinstance(by_key, dict):
+                return {
+                    "by_source": {str(k): str(v) for k, v in by_source.items()},
+                    "by_key": {str(k): str(v) for k, v in by_key.items()},
+                }
+    except Exception:
+        pass
+    return {"by_source": {}, "by_key": {}}
+
+
+def _save_batch_registry_unlocked(reg: dict[str, dict[str, str]]) -> None:
+    import json
+
+    try:
+        BATCHES_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = BATCH_FOLDERS_REGISTRY_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(reg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(BATCH_FOLDERS_REGISTRY_FILE)
+    except Exception:
+        pass
+
+
+def resolve_batch_folder_key(
+    source_path: str | Path,
+    *,
+    register: bool = True,
+) -> Optional[str]:
+    """Resolve an isolated batch subfolder key for external folders (with collision guard).
+
+    - Files inside `workspace/batches/<key>/...` reuse `<key>`.
+    - Files inside standard `workspace/` (samples/proxies/audio/outputs) return None.
+    - Files outside `workspace/` map their parent folder name (e.g. `Session_01`) to a unique key;
+      if another external directory already owns the same leaf name, prepends parent name
+      (e.g. `Parent__Session_01`) or numeric suffix to prevent collisions.
+    """
+    resolved = clean_user_path(str(source_path)).resolve()
+
+    if _is_relative_to(resolved, BATCHES_DIR):
+        rel = resolved.relative_to(BATCHES_DIR.resolve())
+        if rel.parts and not rel.parts[0].startswith("_"):
+            return rel.parts[0]
+        return None
+
+    if _is_relative_to(resolved, WORKSPACE_DIR):
+        return None
+
+    src_dir = resolved if resolved.is_dir() else resolved.parent
+    norm_src = str(src_dir).lower()
+
+    with _BATCH_REG_LOCK:
+        reg = _load_batch_registry_unlocked()
+        by_source = reg["by_source"]
+        by_key = reg["by_key"]
+
+        existing = by_source.get(norm_src)
+        if existing:
+            return existing
+
+        leaf = _sanitize_batch_folder_name(src_dir.name)
+        parent_name = _sanitize_batch_folder_name(src_dir.parent.name) if src_dir.parent != src_dir else ""
+        candidates = [leaf]
+        if parent_name and parent_name.lower() != leaf.lower():
+            candidates.append(f"{parent_name}__{leaf}")
+
+        chosen = ""
+        for cand in candidates:
+            owner = by_key.get(cand)
+            if not owner or owner == norm_src:
+                chosen = cand
+                break
+        if not chosen:
+            base = candidates[-1]
+            suffix = 2
+            while True:
+                cand = f"{base}_{suffix}"
+                owner = by_key.get(cand)
+                if not owner or owner == norm_src:
+                    chosen = cand
+                    break
+                suffix += 1
+
+        if register:
+            by_source[norm_src] = chosen
+            by_key[chosen] = norm_src
+            _save_batch_registry_unlocked(reg)
+        return chosen
+
+
+def resolve_batch_subdirs(
+    source_path: str | Path,
+    *,
+    create: bool = False,
+    register: bool = True,
+) -> BatchOutputDirs:
+    """Return isolated `workspace/batches/<key>/{proxies,transcripts,xml}` for external sources,
+    or default workspace dirs for single-file/in-workspace media.
+    """
+    key = resolve_batch_folder_key(source_path, register=register)
+    if not key:
+        if create:
+            ensure_workspace_dirs()
+        return BatchOutputDirs(
+            batch_key=None,
+            root=WORKSPACE_DIR,
+            proxies=PROXIES_DIR,
+            audio=AUDIO_DIR,
+            transcripts=OUTPUTS_DIR,
+            xml=OUTPUTS_DIR,
+        )
+    root = BATCHES_DIR / key
+    dirs = BatchOutputDirs(
+        batch_key=key,
+        root=root,
+        proxies=root / "proxies",
+        audio=root / "proxies",
+        transcripts=root / "transcripts",
+        xml=root / "xml",
+    )
+    if create:
+        for d in (dirs.proxies, dirs.transcripts, dirs.xml):
+            d.mkdir(parents=True, exist_ok=True)
+    return dirs
 
 DEFAULT_PROXY_RESOLUTION = "480p"
 DEFAULT_PROXY_BITRATE_MBPS = 1.0

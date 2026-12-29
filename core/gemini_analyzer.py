@@ -23,6 +23,7 @@ from google.genai import types
 from pydantic import BaseModel, Field
 
 from core.config import (
+    BATCHES_DIR,
     OUTPUTS_DIR,
     clean_user_path,
     ensure_workspace_dirs,
@@ -754,15 +755,22 @@ def save_analysis_run(run: AnalysisRun, output_dir: Optional[Path] = None) -> Pa
 
 
 def list_analysis_run_files(output_dir: Optional[Path] = None) -> list[Path]:
-    """List saved *_analysis_*.json files sorted newest first."""
-    out_dir = (output_dir or OUTPUTS_DIR).resolve()
-    if not out_dir.exists():
-        return []
-    return sorted(
-        out_dir.glob("*_analysis_*.json"),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
+    """List saved *_analysis_*.json files sorted newest first (scans outputs/ and batches/*/xml/)."""
+    if output_dir is not None:
+        out_dir = output_dir.resolve()
+        if not out_dir.exists():
+            return []
+        return sorted(
+            out_dir.glob("*_analysis_*.json"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    found: list[Path] = []
+    if OUTPUTS_DIR.exists():
+        found.extend(OUTPUTS_DIR.glob("*_analysis_*.json"))
+    if BATCHES_DIR.exists():
+        found.extend(BATCHES_DIR.glob("*/xml/*_analysis_*.json"))
+    return sorted(found, key=lambda p: p.stat().st_mtime, reverse=True)
 
 
 def load_analysis_run(json_path: str | Path) -> AnalysisRun:

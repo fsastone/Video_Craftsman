@@ -292,18 +292,21 @@ LABEL_STYLE_MAP: dict[str, dict[str, object]] = {
     "keep_key_technique": {
         "title_prefix": "[保留重點]",
         "color_name": "Green",
+        "ppro_label": "Forest",
         "rgba": (255, 70, 180, 80),       # A, R, G, B
         "ppro_color": (255 << 24) | (80 << 16) | (180 << 8) | 70,
     },
     "cut_stutter_repeat": {
         "title_prefix": "[口吃可刪]",
         "color_name": "Red",
+        "ppro_label": "Rose",
         "rgba": (255, 210, 44, 54),       # A, R, G, B
         "ppro_color": (255 << 24) | (54 << 16) | (44 << 8) | 210,
     },
     "review_uncertain": {
         "title_prefix": "[待確認]",
         "color_name": "Yellow",
+        "ppro_label": "Yellow",
         "rgba": (255, 208, 161, 43),      # A, R, G, B
         "ppro_color": (255 << 24) | (43 << 16) | (161 << 8) | 208,
     },
@@ -466,6 +469,67 @@ def _add_video_rotation_filter(v_clip: ET.Element, info: MediaInfo) -> None:
     ET.SubElement(p_rot, "value").text = str(premiere_rot)
 
 
+def _add_clip_label(clipitem: ET.Element, segment_label: Optional[str]) -> None:
+    """Attach Premiere Pro English clip color label (`<labels><label2>`) to a clipitem."""
+    if not segment_label:
+        return
+    style = LABEL_STYLE_MAP.get(segment_label)
+    if not style:
+        return
+    ppro_label = str(style.get("ppro_label", "")).strip()
+    if not ppro_label:
+        return
+    labels_el = ET.SubElement(clipitem, "labels")
+    ET.SubElement(labels_el, "label2").text = ppro_label
+
+
+def _build_precut_full_plan(
+    segments: list[EditSegment],
+    effective_fps: float,
+    total_frames: int,
+) -> list[tuple[Optional[EditSegment], int, int]]:
+    """Build a 100% contiguous, gap-free, overlap-free frame partition covering [0, total_frames].
+
+    Each tuple is `(segment_or_none, start_frame, end_frame)` where every frame of the source video
+    is preserved seamlessly as pre-cut through-edits.
+    """
+    if total_frames <= 0:
+        return []
+    ordered = sorted(
+        [s for s in segments if s.end_sec > s.start_sec],
+        key=lambda s: (s.start_sec, s.end_sec),
+    )
+    if not ordered:
+        return [(None, 0, total_frames)]
+
+    plan: list[tuple[Optional[EditSegment], int, int]] = []
+    cursor = 0
+    for seg in ordered:
+        f_in = _sec_to_frame(seg.start_sec, effective_fps, total_frames)
+        f_out = _sec_to_frame(seg.end_sec, effective_fps, total_frames)
+        if f_in < cursor:
+            f_in = cursor
+        if f_out <= f_in:
+            continue
+        # Absorb tiny rounding slivers (<= 2 frames) into the upcoming segment to avoid micro-clips
+        if f_in > cursor:
+            if f_in - cursor <= 2:
+                f_in = cursor
+            else:
+                plan.append((None, cursor, f_in))
+        plan.append((seg, f_in, f_out))
+        cursor = f_out
+
+    if cursor < total_frames:
+        if plan and (total_frames - cursor) <= 2:
+            last_seg, last_in, _ = plan[-1]
+            plan[-1] = (last_seg, last_in, total_frames)
+        else:
+            plan.append((None, cursor, total_frames))
+
+    return plan or [(None, 0, total_frames)]
+
+
 def _add_links(clipitem: ET.Element, group_ids: list[tuple[str, str, int, int]]) -> None:
     """Attach <link> tags so Premiere keeps video and audio clipitems linked together."""
     for ref_id, mediatype, track_idx, clip_idx in group_ids:
@@ -489,6 +553,11 @@ def _build_full_marker_sequence(
     segments: list[EditSegment],
     audio_norm: Optional[AudioNormPlan] = None,
 ) -> None:
+    """Build full-duration pre-cut sequence with Clip Color Labels and locked Clip Markers.
+
+    Every frame [0, total_frames] is preserved seamlessly, pre-cut at AI boundaries so editors can
+    ripple-delete Red blocks or rolling-edit cuts without markers ever drifting out of sync.
+    """
     seq = ET.SubElement(parent_children, "sequence", id=seq_id)
     ET.SubElement(seq, "name").text = seq_name
     ET.SubElement(seq, "duration").text = str(total_frames)
@@ -504,10 +573,7 @@ def _build_full_marker_sequence(
     has_audio = bool(info.audio_codec)
     audio_channels = min(max(info.audio_channels or 2, 1), 2) if has_audio else 0
 
-    v_clip_id = f"{seq_id}-clip-v1"
-    link_group: list[tuple[str, str, int, int]] = [(v_clip_id, "video", 1, 1)]
-    for ch in range(1, audio_channels + 1):
-        link_group.append((f"{seq_id}-clip-a{ch}", "audio", ch, 1))
+    precut_plan = _build_precut_full_plan(segments, effective_fps, total_frames)
 
     # Video track
     video = ET.SubElement(media, "video")
@@ -519,23 +585,9 @@ def _build_full_marker_sequence(
     ET.SubElement(v_sc, "anamorphic").text = "FALSE"
     ET.SubElement(v_sc, "pixelaspectratio").text = "square"
     ET.SubElement(v_sc, "fielddominance").text = "none"
-
     v_track = ET.SubElement(video, "track")
-    v_clip = ET.SubElement(v_track, "clipitem", id=v_clip_id)
-    ET.SubElement(v_clip, "name").text = info.filename
-    ET.SubElement(v_clip, "enabled").text = "TRUE"
-    ET.SubElement(v_clip, "duration").text = str(total_frames)
-    _add_rate(v_clip, timebase, is_ntsc)
-    ET.SubElement(v_clip, "start").text = "0"
-    ET.SubElement(v_clip, "end").text = str(total_frames)
-    ET.SubElement(v_clip, "in").text = "0"
-    ET.SubElement(v_clip, "out").text = str(total_frames)
-    _add_file_definition(v_clip, file_id, info, timebase, is_ntsc, total_frames)
-    _add_video_rotation_filter(v_clip, info)
-    if len(link_group) > 1:
-        _add_links(v_clip, link_group)
 
-    # Audio tracks
+    audio_tracks: list[ET.Element] = []
     if has_audio:
         audio = ET.SubElement(media, "audio")
         ET.SubElement(audio, "numOutputChannels").text = str(audio_channels)
@@ -543,32 +595,53 @@ def _build_full_marker_sequence(
         a_sc = ET.SubElement(a_fmt, "samplecharacteristics")
         ET.SubElement(a_sc, "depth").text = "16"
         ET.SubElement(a_sc, "samplerate").text = str(info.audio_sample_rate or 48000)
+        for _ in range(audio_channels):
+            audio_tracks.append(ET.SubElement(audio, "track"))
 
+    for idx, (seg, f_in, f_out) in enumerate(precut_plan, start=1):
+        v_clip_id = f"{seq_id}-clip-v1-{idx}"
+        link_group: list[tuple[str, str, int, int]] = [(v_clip_id, "video", 1, idx)]
         for ch in range(1, audio_channels + 1):
-            a_track = ET.SubElement(audio, "track")
-            a_clip = ET.SubElement(a_track, "clipitem", id=f"{seq_id}-clip-a{ch}")
+            link_group.append((f"{seq_id}-clip-a{ch}-{idx}", "audio", ch, idx))
+
+        v_clip = ET.SubElement(v_track, "clipitem", id=v_clip_id)
+        ET.SubElement(v_clip, "name").text = info.filename
+        ET.SubElement(v_clip, "enabled").text = "TRUE"
+        ET.SubElement(v_clip, "duration").text = str(total_frames)
+        _add_rate(v_clip, timebase, is_ntsc)
+        ET.SubElement(v_clip, "start").text = str(f_in)
+        ET.SubElement(v_clip, "end").text = str(f_out)
+        ET.SubElement(v_clip, "in").text = str(f_in)
+        ET.SubElement(v_clip, "out").text = str(f_out)
+        if idx == 1:
+            _add_file_definition(v_clip, file_id, info, timebase, is_ntsc, total_frames)
+        else:
+            ET.SubElement(v_clip, "file", id=file_id)
+        _add_video_rotation_filter(v_clip, info)
+        if seg is not None:
+            _add_marker(v_clip, seg, f_in, f_out)
+            _add_clip_label(v_clip, seg.label)
+        if len(link_group) > 1:
+            _add_links(v_clip, link_group)
+
+        for ch, a_track in enumerate(audio_tracks, start=1):
+            a_clip = ET.SubElement(a_track, "clipitem", id=f"{seq_id}-clip-a{ch}-{idx}")
             ET.SubElement(a_clip, "name").text = info.filename
             ET.SubElement(a_clip, "enabled").text = "TRUE"
             ET.SubElement(a_clip, "duration").text = str(total_frames)
             _add_rate(a_clip, timebase, is_ntsc)
-            ET.SubElement(a_clip, "start").text = "0"
-            ET.SubElement(a_clip, "end").text = str(total_frames)
-            ET.SubElement(a_clip, "in").text = "0"
-            ET.SubElement(a_clip, "out").text = str(total_frames)
+            ET.SubElement(a_clip, "start").text = str(f_in)
+            ET.SubElement(a_clip, "end").text = str(f_out)
+            ET.SubElement(a_clip, "in").text = str(f_in)
+            ET.SubElement(a_clip, "out").text = str(f_out)
             ET.SubElement(a_clip, "file", id=file_id)
             st_el = ET.SubElement(a_clip, "sourcetrack")
             ET.SubElement(st_el, "mediatype").text = "audio"
             ET.SubElement(st_el, "trackindex").text = str(ch)
-            _add_audio_levels_filter(a_clip, audio_norm, effective_fps, 0, total_frames)
+            _add_audio_levels_filter(a_clip, audio_norm, effective_fps, f_in, f_out)
+            if seg is not None:
+                _add_clip_label(a_clip, seg.label)
             _add_links(a_clip, link_group)
-
-    # Add colored timeline markers on the sequence
-    for seg in sorted(segments, key=lambda s: (s.start_sec, s.end_sec)):
-        in_f = _sec_to_frame(seg.start_sec, effective_fps, max(0, total_frames - 1))
-        out_f = _sec_to_frame(seg.end_sec, effective_fps, total_frames)
-        if out_f <= in_f:
-            out_f = min(total_frames, in_f + max(1, timebase // 2))
-        _add_marker(seq, seg, in_f, out_f)
 
 
 def _merge_keep_segments(
@@ -685,6 +758,8 @@ def _build_auto_cut_sequence(
         ET.SubElement(v_clip, "out").text = str(src_out)
         ET.SubElement(v_clip, "file", id=file_id)
         _add_video_rotation_filter(v_clip, info)
+        _add_marker(v_clip, seg, src_in, src_out)
+        _add_clip_label(v_clip, seg.label)
         if len(link_group) > 1:
             _add_links(v_clip, link_group)
 
@@ -703,9 +778,8 @@ def _build_auto_cut_sequence(
             ET.SubElement(st_el, "mediatype").text = "audio"
             ET.SubElement(st_el, "trackindex").text = str(ch)
             _add_audio_levels_filter(a_clip, audio_norm, effective_fps, src_in, src_out)
+            _add_clip_label(a_clip, seg.label)
             _add_links(a_clip, link_group)
-
-        _add_marker(seq, seg, tl_start, tl_end)
 
 
 def export_premiere_xml(

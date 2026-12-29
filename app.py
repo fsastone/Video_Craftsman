@@ -27,6 +27,7 @@ from core.batch_runner import (
 )
 from core.config import (
     AUDIO_DIR,
+    BATCHES_DIR,
     DEFAULT_PROXY_BITRATE_MBPS,
     DEFAULT_PROXY_RESOLUTION,
     GLOSSARY_FILE,
@@ -49,6 +50,7 @@ from core.config import (
     load_local_glossary,
     lookup_original_for_proxy,
     register_folder_originals,
+    resolve_batch_subdirs,
     save_glossary_store,
     save_local_glossary,
 )
@@ -63,8 +65,10 @@ from core.gemini_batch_api import (
 )
 from core.pipeline_runner import (
     clear_pipeline_state,
+    find_exact_srt_for_original,
     find_existing_proxy_for_original,
     find_existing_srt_for_original,
+    find_existing_wav_for_original,
     get_pipeline_state,
     is_pipeline_running,
     request_stop_pipeline,
@@ -423,35 +427,174 @@ def _canonical_stem(path: Path) -> str:
     return stem
 
 
+def _list_batch_folder_keys() -> list[str]:
+    """Return sorted list of batch project subfolder names under workspace/batches/."""
+    if not BATCHES_DIR.is_dir():
+        return []
+    return sorted(
+        (d.name for d in BATCHES_DIR.iterdir() if d.is_dir() and not d.name.startswith("_")),
+        key=str.lower,
+    )
+
+
+def _count_batch_processed_videos() -> int:
+    """Count unique original videos that have any processed artifact under workspace/batches/."""
+    if not BATCHES_DIR.is_dir():
+        return 0
+    total = 0
+    for bdir in BATCHES_DIR.iterdir():
+        if not bdir.is_dir() or bdir.name.startswith("_"):
+            continue
+        stems: set[str] = set()
+
+        pdir = bdir / "proxies"
+        if pdir.is_dir():
+            for f in pdir.iterdir():
+                if f.is_file() and (f.suffix.lower() in VIDEO_EXTENSIONS or f.suffix.lower() == ".wav"):
+                    stems.add(_canonical_stem(f).lower())
+
+        tdir = bdir / "transcripts"
+        srt_stems: list[str] = []
+        if tdir.is_dir():
+            for f in tdir.iterdir():
+                if not f.is_file():
+                    continue
+                if f.name.endswith("_transcript.json"):
+                    stems.add(f.stem[: -len("_transcript")].lower())
+                elif f.suffix.lower() == ".srt":
+                    srt_stems.append(f.stem.lower())
+
+        xdir = bdir / "xml"
+        if xdir.is_dir():
+            for f in xdir.iterdir():
+                if not f.is_file():
+                    continue
+                if "_analysis_" in f.name and f.suffix.lower() == ".json":
+                    stems.add(f.name.split("_analysis_", 1)[0].lower())
+                elif f.suffix.lower() == ".xml":
+                    cleaned = re.sub(r"_\d{8}_\d{6}_.*$", "", f.stem)
+                    cleaned = re.sub(r"_premiere$", "", cleaned, flags=re.IGNORECASE)
+                    stems.add(cleaned.lower())
+
+        # Any standalone .srt whose base stem isn't already represented
+        for ss in sorted(srt_stems, key=len):
+            if ss in stems or any(ss.startswith(f"{k}_") for k in stems):
+                continue
+            base = re.sub(r"_proofread$", "", ss)
+            stems.add(base)
+
+        total += len(stems)
+    return total
+
+
+def _batch_tag_for_path(p: Path) -> str:
+    """Return batch folder key (e.g. 'Session_01') if p resides inside workspace/batches/<key>/... else ''."""
+    try:
+        rel = p.resolve().relative_to(BATCHES_DIR.resolve())
+        if rel.parts and not rel.parts[0].startswith("_"):
+            return rel.parts[0]
+    except ValueError:
+        pass
+    return ""
+
+
+def _format_media_with_batch(p: Path, include_size: bool = True) -> str:
+    tag = _batch_tag_for_path(p)
+    prefix = f"[{tag}] " if tag else ""
+    if include_size and p.is_file():
+        return f"{prefix}{p.name} ({_format_size(p.stat().st_size)})"
+    return f"{prefix}{p.name}"
+
+
+def _list_all_proxies() -> list[Path]:
+    """List proxy videos across workspace/proxies/ and workspace/batches/*/proxies/, newest first."""
+    found: list[Path] = list(list_video_files(PROXIES_DIR))
+    if BATCHES_DIR.is_dir():
+        for bdir in BATCHES_DIR.iterdir():
+            pdir = bdir / "proxies"
+            if bdir.is_dir() and not bdir.name.startswith("_") and pdir.is_dir():
+                found.extend(list_video_files(pdir))
+    return sorted(found, key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+def _list_all_wavs() -> list[Path]:
+    """List Whisper WAV files across workspace/audio/ and workspace/batches/*/proxies/, newest first."""
+    found: list[Path] = list(AUDIO_DIR.glob("*.wav")) if AUDIO_DIR.is_dir() else []
+    if BATCHES_DIR.is_dir():
+        for bdir in BATCHES_DIR.iterdir():
+            pdir = bdir / "proxies"
+            if bdir.is_dir() and not bdir.name.startswith("_") and pdir.is_dir():
+                found.extend(pdir.glob("*.wav"))
+    return sorted(found, key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+def _list_all_srts() -> list[Path]:
+    """List subtitle .srt files across workspace/outputs/ and workspace/batches/*/transcripts/, newest first."""
+    found: list[Path] = list(OUTPUTS_DIR.glob("*.srt")) if OUTPUTS_DIR.is_dir() else []
+    if BATCHES_DIR.is_dir():
+        for bdir in BATCHES_DIR.iterdir():
+            tdir = bdir / "transcripts"
+            if bdir.is_dir() and not bdir.name.startswith("_") and tdir.is_dir():
+                found.extend(tdir.glob("*.srt"))
+    return sorted(found, key=lambda p: p.stat().st_mtime, reverse=True)
+
+
 def _find_existing_ffmpeg_outputs(src_path: Path, orig_size_bytes: int) -> list[tuple[str, Path, str]]:
-    """Detect existing proxy MP4 and Whisper WAV on disk for a source video."""
+    """Detect existing proxy MP4 and Whisper WAV on disk across batch subfolder and default workspace."""
     stem = _canonical_stem(src_path)
+    bdirs = resolve_batch_subdirs(src_path, create=False, register=False)
+    proxy_dirs = [bdirs.proxies] + ([PROXIES_DIR] if bdirs.proxies != PROXIES_DIR else [])
+    audio_dirs = [bdirs.audio] + ([AUDIO_DIR] if bdirs.audio != AUDIO_DIR else [])
+
     found: list[tuple[str, Path, str]] = []
-    for p in sorted(PROXIES_DIR.glob(f"{stem}_proxy_*.mp4"), key=lambda x: x.stat().st_mtime, reverse=True):
-        sz = p.stat().st_size
-        saved = (1 - sz / orig_size_bytes) * 100 if orig_size_bytes > 0 else 0.0
-        found.append(("既有 Proxy", p, f"{_format_size(sz)}（省 {saved:.1f}%）"))
-    wav = AUDIO_DIR / f"{stem}_16k_mono.wav"
-    if wav.is_file():
-        found.append(("既有 WAV", wav, _format_size(wav.stat().st_size)))
+    seen_p: set[str] = set()
+    for pd_dir in proxy_dirs:
+        if not pd_dir.is_dir():
+            continue
+        for p in sorted(pd_dir.glob(f"{stem}_proxy_*.mp4"), key=lambda x: x.stat().st_mtime, reverse=True):
+            rp = str(p.resolve())
+            if rp in seen_p:
+                continue
+            seen_p.add(rp)
+            sz = p.stat().st_size
+            saved = (1 - sz / orig_size_bytes) * 100 if orig_size_bytes > 0 else 0.0
+            found.append(("既有 Proxy", p, f"{_format_size(sz)}（省 {saved:.1f}%）"))
+
+    for ad_dir in audio_dirs:
+        wav = ad_dir / f"{stem}_16k_mono.wav"
+        if wav.is_file():
+            found.append(("既有 WAV", wav, _format_size(wav.stat().st_size)))
+            break
     return found
 
 
 def _load_persisted_transcript(
     selected_input: Optional[Path],
 ) -> tuple[Optional[TranscriptResult], dict[str, Path], Optional[Path]]:
-    """Auto-load existing transcript JSON from workspace/outputs (matches selected file or newest)."""
+    """Auto-load existing transcript JSON from batch transcripts/ or workspace/outputs/."""
     target_json: Optional[Path] = None
     if selected_input is not None:
-        cand = OUTPUTS_DIR / f"{_canonical_stem(selected_input)}_transcript.json"
-        if cand.is_file():
-            target_json = cand
+        c_stem = _canonical_stem(selected_input)
+        bdirs = resolve_batch_subdirs(selected_input, create=False, register=False)
+        search_dirs = [bdirs.transcripts]
+        if bdirs.transcripts != OUTPUTS_DIR:
+            search_dirs.append(OUTPUTS_DIR)
+        for d in search_dirs:
+            cand = d / f"{c_stem}_transcript.json"
+            if cand.is_file():
+                target_json = cand
+                break
+        if target_json is None and BATCHES_DIR.is_dir():
+            for cand in sorted(BATCHES_DIR.glob(f"*/transcripts/{c_stem}_transcript.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+                if cand.is_file():
+                    target_json = cand
+                    break
+
     if target_json is None:
-        all_tr = sorted(
-            OUTPUTS_DIR.glob("*_transcript.json"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
+        all_tr: list[Path] = list(OUTPUTS_DIR.glob("*_transcript.json")) if OUTPUTS_DIR.is_dir() else []
+        if BATCHES_DIR.is_dir():
+            all_tr.extend(BATCHES_DIR.glob("*/transcripts/*_transcript.json"))
+        all_tr.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         if all_tr:
             target_json = all_tr[0]
     if target_json is None:
@@ -466,17 +609,18 @@ def _load_persisted_transcript(
     if res.proofread_model and res.proofread_segments and res.proofread_model not in res.proofread_variants:
         res.proofread_variants[res.proofread_model] = res.proofread_segments
 
+    tr_dir = target_json.parent
     stem = target_json.stem[: -len("_transcript")]
     files: dict[str, Path] = {"json": target_json}
-    raw_srt = OUTPUTS_DIR / f"{stem}.srt"
+    raw_srt = tr_dir / f"{stem}.srt"
     if raw_srt.is_file():
         files["srt"] = raw_srt
 
     # Map each saved local-model proofread SRT (<stem>_<model_tag>.srt) + legacy fallback
     for model_key in res.proofread_variants:
         tag = sanitize_model_tag(model_key)
-        p_new = OUTPUTS_DIR / f"{stem}_{tag}.srt"
-        p_legacy = OUTPUTS_DIR / f"{stem}_proofread.srt"
+        p_new = tr_dir / f"{stem}_{tag}.srt"
+        p_legacy = tr_dir / f"{stem}_proofread.srt"
         if p_new.is_file():
             files[f"model_srt::{model_key}"] = p_new
         elif p_legacy.is_file():
@@ -488,7 +632,7 @@ def _list_persisted_analyses_for_proxy(
     selected_proxy: Optional[Path],
 ) -> tuple[list[tuple[Path, AnalysisRun]], bool]:
     """Return (saved AnalysisRuns, matched_current_proxy) newest first; fallback to all runs if none match."""
-    all_files = list_analysis_run_files(OUTPUTS_DIR)
+    all_files = list_analysis_run_files()
     if not all_files:
         return [], False
 
@@ -676,16 +820,18 @@ def _render_sidebar() -> dict[str, dict[str, object]]:
         proxy_count = len(list_video_files(PROXIES_DIR))
         audio_count = len(list(AUDIO_DIR.glob("*.wav"))) if AUDIO_DIR.exists() else 0
         output_count = (
-            len([p for p in OUTPUTS_DIR.iterdir() if p.is_file()])
+            len([p for p in OUTPUTS_DIR.iterdir() if p.is_file() and not p.name.startswith("_")])
             if OUTPUTS_DIR.exists()
             else 0
         )
+        batch_video_count = _count_batch_processed_videos()
 
         st.markdown(
             f"- `samples/`（原片）：**{sample_count}**\n"
             f"- `proxies/`（代理）：**{proxy_count}**\n"
             f"- `audio/`（WAV）：**{audio_count}**\n"
-            f"- `outputs/`（輸出）：**{output_count}**"
+            f"- `outputs/`（輸出）：**{output_count}**\n"
+            f"- `batches/`（批次）：**{batch_video_count}**"
         )
 
     return status
@@ -821,37 +967,29 @@ def _render_workspace_inventory() -> None:
             p_h.markdown("**Proxies (`proxies/`)**")
             if p_b.button("📂 開啟", key="inv_open_proxies", use_container_width=True):
                 _open_local_file(PROXIES_DIR)
-            proxy_files = sorted(
-                list_video_files(PROXIES_DIR),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
+            proxy_files = _list_all_proxies()
             if not proxy_files:
                 st.caption("尚無檔案")
             else:
                 for pf in proxy_files[:10]:
                     stat = pf.stat()
                     ts = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M")
-                    st.markdown(f"- `{pf.name}` — {_format_size(stat.st_size)}（{ts}）")
+                    st.markdown(f"- `{_format_media_with_batch(pf, include_size=False)}` — {_format_size(stat.st_size)}（{ts}）")
                 if len(proxy_files) > 10:
                     st.caption(f"…另有 {len(proxy_files) - 10} 檔")
         with col_a:
             a_h, a_b = st.columns([3.2, 1.2], vertical_alignment="center")
-            a_h.markdown("**Whisper WAV (`audio/`)**")
+            a_h.markdown("**Whisper WAV (`audio/` ＋ 批次)**")
             if a_b.button("📂 開啟", key="inv_open_audio", use_container_width=True):
                 _open_local_file(AUDIO_DIR)
-            wav_files = sorted(
-                AUDIO_DIR.glob("*.wav"),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
+            wav_files = _list_all_wavs()
             if not wav_files:
                 st.caption("尚無檔案")
             else:
                 for wf in wav_files[:10]:
                     stat = wf.stat()
                     ts = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M")
-                    st.markdown(f"- `{wf.name}` — {_format_size(stat.st_size)}（{ts}）")
+                    st.markdown(f"- `{_format_media_with_batch(wf, include_size=False)}` — {_format_size(stat.st_size)}（{ts}）")
                 if len(wav_files) > 10:
                     st.caption(f"…另有 {len(wav_files) - 10} 檔")
 
@@ -929,15 +1067,30 @@ def _render_tab1_ffmpeg(env_status: dict[str, dict[str, object]]) -> None:
                     t0 = time.perf_counter()
                     try:
                         orig_sz = vpath.stat().st_size
+                        bdirs = resolve_batch_subdirs(vpath, create=False, register=True)
+                        b_out_dir = bdirs.proxies if bdirs.batch_key else None
+                        if b_out_dir is not None:
+                            b_out_dir.mkdir(parents=True, exist_ok=True)
                         if b_action == "Proxy + WAV":
-                            res_map = create_proxy_and_audio(vpath, resolution=b_res, video_bitrate_mbps=b_br, use_nvenc=b_nvenc, progress_callback=_b_cb)
+                            res_map = create_proxy_and_audio(
+                                vpath,
+                                resolution=b_res,
+                                video_bitrate_mbps=b_br,
+                                use_nvenc=b_nvenc,
+                                output_dir=b_out_dir,
+                                progress_callback=_b_cb,
+                            )
                             out_desc = f"Proxy {_format_size(res_map['proxy'].stat().st_size)} + WAV {_format_size(res_map['audio'].stat().st_size)}"
                         elif b_action == "僅 Proxy":
-                            p_out = create_proxy(vpath, resolution=b_res, video_bitrate_mbps=b_br, use_nvenc=b_nvenc, progress_callback=_b_cb)
+                            p_target = (b_out_dir / f"{vpath.stem}_proxy_{b_res}.mp4") if b_out_dir else None
+                            p_out = create_proxy(vpath, output_path=p_target, resolution=b_res, video_bitrate_mbps=b_br, use_nvenc=b_nvenc, progress_callback=_b_cb)
                             out_desc = f"Proxy {_format_size(p_out.stat().st_size)}"
                         else:
-                            w_out = extract_whisper_audio(vpath, progress_callback=_b_cb)
+                            w_target = (b_out_dir / f"{vpath.stem}_16k_mono.wav") if b_out_dir else None
+                            w_out = extract_whisper_audio(vpath, output_path=w_target, progress_callback=_b_cb)
                             out_desc = f"WAV {_format_size(w_out.stat().st_size)}"
+                        if bdirs.batch_key:
+                            out_desc = f"[{bdirs.batch_key}/proxies] {out_desc}"
                         rows.append({
                             "影片": vpath.name,
                             "原大小": _format_size(orig_sz),
@@ -1499,10 +1652,15 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
     selected_input: Optional[Path] = None
     selected_batch_inputs: list[Path] = []
 
+    batch_keys = _list_batch_folder_keys()
     if tab2_workflow == "多檔批次轉錄":
+        b_opts = ["工作區 audio/（WAV）", "工作區 samples/（原片）"]
+        if batch_keys:
+            b_opts.append("批次資料夾（batches/）")
+        b_opts.append("自訂資料夾（剪輯成片）")
         b_preset = st.radio(
             "批次資料夾來源",
-            options=["工作區 audio/（WAV）", "工作區 samples/（原片）", "自訂資料夾（剪輯成片）"],
+            options=b_opts,
             horizontal=True,
             key="tab2_batch_src_type",
         )
@@ -1510,6 +1668,9 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
             batch_dir = AUDIO_DIR
         elif b_preset.startswith("工作區 samples"):
             batch_dir = SAMPLES_DIR
+        elif b_preset.startswith("批次資料夾"):
+            picked_bk = st.selectbox("選擇批次專案資料夾", options=batch_keys, key="tab2_batch_bk")
+            batch_dir = BATCHES_DIR / picked_bk / "proxies"
         else:
             custom_b_dir = _render_folder_picker_row(
                 label="成片資料夾路徑",
@@ -1541,9 +1702,13 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
         )
 
         if source_mode == "從資料夾選取":
+            s_opts = ["audio/（WAV）", "samples/（原片）"]
+            if batch_keys:
+                s_opts.append("batches/（批次專案）")
+            s_opts.append("自訂資料夾（成片用）")
             dir_preset = st.radio(
                 "資料夾快速切換",
-                options=["audio/（WAV）", "samples/（原片）", "自訂資料夾（成片用）"],
+                options=s_opts,
                 horizontal=True,
                 label_visibility="collapsed",
                 key="tab2_dir_preset",
@@ -1552,6 +1717,9 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
                 scan_dir = AUDIO_DIR
             elif dir_preset.startswith("samples"):
                 scan_dir = SAMPLES_DIR
+            elif dir_preset.startswith("batches"):
+                picked_bk = st.selectbox("選擇批次專案資料夾", options=batch_keys, key="tab2_single_bk")
+                scan_dir = BATCHES_DIR / picked_bk / "proxies"
             else:
                 ext_dir_str = _render_folder_picker_row(
                     label="外部成片資料夾路徑（支援任意本機資料夾）",
@@ -1774,10 +1942,16 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
 
     with oll_col3:
         if tab2_workflow == "多檔批次轉錄":
-            batch_ready_tr = [
-                p for p in selected_batch_inputs
-                if (OUTPUTS_DIR / f"{_canonical_stem(p)}_transcript.json").is_file()
-            ]
+            def _find_batch_tr_json(src_p: Path) -> Optional[Path]:
+                bd = resolve_batch_subdirs(src_p, create=False, register=False)
+                c_stem = _canonical_stem(src_p)
+                for cand_d in ([bd.transcripts, OUTPUTS_DIR] if bd.transcripts != OUTPUTS_DIR else [OUTPUTS_DIR]):
+                    cand = cand_d / f"{c_stem}_transcript.json"
+                    if cand.is_file():
+                        return cand
+                return None
+
+            batch_ready_tr = [p for p in selected_batch_inputs if _find_batch_tr_json(p) is not None]
             can_batch_po = bool(batch_ready_tr and oll_ready and has_local_models)
             b_act1, b_act2 = st.columns(2)
             run_batch_stt = b_act1.button(
@@ -1864,15 +2038,22 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
                             use_dual_ear=use_dual_ear,
                             progress_callback=_b_oll_cb,
                         )
+                    bdirs = resolve_batch_subdirs(item_path, create=False, register=True)
                     exported = export_transcript_outputs(
-                result,
-                max_chars_per_line=max_chars,
-                also_save_beside_source=save_beside_source,
-            )
+                        result,
+                        output_dir=bdirs.transcripts,
+                        max_chars_per_line=max_chars,
+                        also_save_beside_source=save_beside_source,
+                    )
+                    srt_disp = (
+                        f"{bdirs.batch_key}/transcripts/{exported['srt'].name}"
+                        if bdirs.batch_key
+                        else exported["srt"].name
+                    )
                     rows.append({
                         "檔案": item_path.name,
                         "時長": f"{result.duration_sec:.1f}s",
-                        "輸出 SRT": exported["srt"].name,
+                        "輸出 SRT": srt_disp,
                         "耗時": f"{time.perf_counter() - t0:.1f}s",
                         "狀態": "✅ 完成",
                     })
@@ -1892,8 +2073,15 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
         # Gather persisted records for currently selected batch items
         batch_records: list[tuple[Path, Path, TranscriptResult]] = []
         for item_path in selected_batch_inputs:
-            tr_json = OUTPUTS_DIR / f"{_canonical_stem(item_path)}_transcript.json"
-            if tr_json.is_file():
+            bd = resolve_batch_subdirs(item_path, create=False, register=False)
+            c_stem = _canonical_stem(item_path)
+            tr_json: Optional[Path] = None
+            for cand_d in ([bd.transcripts, OUTPUTS_DIR] if bd.transcripts != OUTPUTS_DIR else [OUTPUTS_DIR]):
+                cand = cand_d / f"{c_stem}_transcript.json"
+                if cand.is_file():
+                    tr_json = cand
+                    break
+            if tr_json is not None:
                 try:
                     tr_obj = TranscriptResult.model_validate_json(tr_json.read_text(encoding="utf-8"))
                     if tr_obj.proofread_model and tr_obj.proofread_segments and tr_obj.proofread_model not in tr_obj.proofread_variants:
@@ -1943,10 +2131,11 @@ def _render_tab2_whisper(env_status: dict[str, dict[str, object]]) -> None:
                         )
                         exported = export_transcript_outputs(
                             tr_obj,
+                            output_dir=_tr_json.parent,
                             max_chars_per_line=max_chars,
                             also_save_beside_source=save_beside_source,
                         )
-                        pr_out = exported.get("proofread_srt") or exported["srt"]
+                        pr_out = exported.get(f"model_srt::{ollama_model}") or exported["srt"]
                         rows.append({
                             "檔案": item_path.name,
                             "校對模型": ollama_model,
@@ -2445,11 +2634,14 @@ def _guess_subtitle_for_proxy(
     stem_l = stem.lower()
     stem_is_final = any(stem_l.endswith(f"_{m}") or stem_l.endswith(f"-{m}") for m in _FINAL_SUFFIX_MARKERS)
 
-    search_dirs: list[Path] = [OUTPUTS_DIR]
-    if proxy_path.parent.is_dir():
+    bdirs = resolve_batch_subdirs(proxy_path, create=False, register=False)
+    search_dirs: list[Path] = [bdirs.transcripts]
+    if OUTPUTS_DIR not in search_dirs:
+        search_dirs.append(OUTPUTS_DIR)
+    if proxy_path.parent.is_dir() and proxy_path.parent not in search_dirs:
         search_dirs.append(proxy_path.parent)
     for d in extra_dirs or []:
-        if d.is_dir():
+        if d.is_dir() and d not in search_dirs:
             search_dirs.append(d)
 
     seen_paths: set[str] = set()
@@ -2805,7 +2997,9 @@ def _render_analysis_run_card(
                     else None
                 )
                 stem = Path(run.original_video_path).stem
-                out_xml = OUTPUTS_DIR / f"{stem}_{run.run_id}.xml"
+                bdirs = resolve_batch_subdirs(run.original_video_path or run.proxy_video_path, create=False, register=True)
+                bdirs.xml.mkdir(parents=True, exist_ok=True)
+                out_xml = bdirs.xml / f"{stem}_{run.run_id}.xml"
                 xml_path = export_premiere_xml(
                     original_video_path=run.original_video_path,
                     segments=run.segments,
@@ -2824,12 +3018,17 @@ def _render_analysis_run_card(
     exported_xml: Optional[Path] = st.session_state.get(xml_state_key)
     if exported_xml is None:
         stem = Path(run.original_video_path).stem
-        for cand_xml in (
-            OUTPUTS_DIR / f"{stem}_{run.run_id}.xml",
-            OUTPUTS_DIR / f"{stem}_premiere.xml",
-        ):
-            if cand_xml.is_file():
-                exported_xml = cand_xml
+        bdirs = resolve_batch_subdirs(run.original_video_path or run.proxy_video_path, create=False, register=False)
+        xml_search = [bdirs.xml] + ([OUTPUTS_DIR] if bdirs.xml != OUTPUTS_DIR else [])
+        for xdir in xml_search:
+            for cand_xml in (
+                xdir / f"{stem}_{run.run_id}.xml",
+                xdir / f"{stem}_premiere.xml",
+            ):
+                if cand_xml.is_file():
+                    exported_xml = cand_xml
+                    break
+            if exported_xml is not None:
                 break
     if exported_xml and exported_xml.exists():
         norm_meta = str(st.session_state.get(xml_meta_key, "") or "")
@@ -2850,7 +3049,7 @@ def _get_existing_analysis_models_for_video(
     stem = _canonical_stem(Path(orig_or_proxy_path))
     found: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
-    for fpath in list_analysis_run_files(OUTPUTS_DIR):
+    for fpath in list_analysis_run_files():
         if not fpath.name.startswith(f"{stem}_analysis_"):
             continue
         try:
@@ -3022,7 +3221,7 @@ def _render_cloud_batch_inbox(key_prefix: str, gem_ready: bool) -> None:
     ]
     top_c1, top_c2 = st.columns([2.6, 1.4], vertical_alignment="center")
     top_c1.caption(
-        f"共 **{len(store.jobs)}** 筆雲端任務（待檢視／領取 **{len(uncollected)}** 筆｜以你的 API Key 驗證拉取，無公開連結）"
+        f"共 **{len(store.jobs)}** 筆雲端任務（待檢視／領取 **{len(uncollected)}** 筆）"
     )
     if top_c2.button(
         "🔄 全部檢查進度並領取",
@@ -3069,7 +3268,7 @@ def _render_cloud_batch_inbox(key_prefix: str, gem_ready: bool) -> None:
         )
         with st.expander(hdr, expanded=(idx == 0 and not job.results_downloaded)):
             st.caption(
-                f"任務 ID：`{job.job_name}` ｜ 模式：`{job.mode}` ｜ 最後更新：{job.updated_at[:16]}"
+                f"模式：`{job.mode}` ｜ 最後更新：{job.updated_at[:16]}"
                 + (" ｜ 遠端暫存檔已清理" if job.remote_files_cleaned else "")
             )
             if job.error_message:
@@ -3103,8 +3302,22 @@ def _render_cloud_batch_inbox(key_prefix: str, gem_ready: bool) -> None:
             else:
                 ac1.button("📦 已領取", disabled=True, use_container_width=True, key=f"{key_prefix}_cb_done_{job.job_name}")
 
-            if ac2.button("📁 outputs 資料夾", use_container_width=True, key=f"{key_prefix}_cb_dir_{job.job_name}"):
-                _open_local_file(OUTPUTS_DIR)
+            batch_xml_dirs = {
+                resolve_batch_subdirs(it.original_path or it.proxy_path, create=False, register=False).xml
+                for it in job.items
+            }
+            existing_xml_dirs = [d for d in batch_xml_dirs if d.is_dir()]
+            if len(existing_xml_dirs) == 1:
+                open_target_dir = existing_xml_dirs[0]
+                dir_btn_label = f"📁 {open_target_dir.parent.name}/xml" if open_target_dir != OUTPUTS_DIR else "📁 outputs 資料夾"
+            elif len(existing_xml_dirs) > 1:
+                open_target_dir = BATCHES_DIR
+                dir_btn_label = "📁 batches 資料夾"
+            else:
+                open_target_dir = OUTPUTS_DIR
+                dir_btn_label = "📁 outputs 資料夾"
+            if ac2.button(dir_btn_label, use_container_width=True, key=f"{key_prefix}_cb_dir_{job.job_name}"):
+                _open_local_file(open_target_dir)
 
             if job.state in ACTIVE_BATCH_STATES:
                 if ac3.button("🛑 取消任務", use_container_width=True, disabled=not gem_ready, key=f"{key_prefix}_cb_cancel_{job.job_name}"):
@@ -3158,7 +3371,7 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
         key="tab3_workflow_mode",
     )
 
-    proxies = sorted(list_video_files(PROXIES_DIR), key=lambda p: p.stat().st_mtime, reverse=True)
+    proxies = _list_all_proxies()
 
     selected_proxy: Optional[Path] = None
     orig_path_str = ""
@@ -3173,7 +3386,7 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
                 selected_proxy = st.selectbox(
                     f"選擇代理影片（共 {len(proxies)} 檔）",
                     options=proxies,
-                    format_func=lambda p: f"{p.name} ({_format_size(p.stat().st_size)})",
+                    format_func=_format_media_with_batch,
                     key="tab3_proxy_select",
                 )
             else:
@@ -3184,11 +3397,7 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
                     if cand.is_file():
                         selected_proxy = cand.resolve()
 
-        srt_files = sorted(
-            OUTPUTS_DIR.glob("*.srt"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
+        srt_files = _list_all_srts()
         tr_options = ["（不附加逐字稿）"] + [str(p) for p in srt_files]
 
         proxy_sig = str(selected_proxy.resolve()) if selected_proxy else ""
@@ -3246,7 +3455,7 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
         transcript_choice = st.selectbox(
             tr_label,
             options=tr_options,
-            format_func=lambda x: x if x.startswith("（") else Path(x).name,
+            format_func=lambda x: x if x.startswith("（") else _format_media_with_batch(Path(x), include_size=False),
             key="tab3_transcript_select",
         )
         if not transcript_choice.startswith("（") and Path(transcript_choice).is_file():
@@ -3277,7 +3486,7 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
                 f"選擇要批次分析的代理影片（共 {len(proxies)} 檔，預設全選，可點 × 移除）：",
                 options=proxies,
                 default=proxies,
-                format_func=lambda p: f"{p.name} ({_format_size(p.stat().st_size)})",
+                format_func=_format_media_with_batch,
                 key="tab3_batch_proxies",
             )
             auto_attach_tr = st.checkbox("自動附加對應字幕 .srt", value=True, key="tab3_batch_tr")
@@ -3687,10 +3896,12 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
                                 transcript_text=tr_txt,
                                 progress_callback=_bg_cb,
                             )
-                            save_analysis_run(run)
+                            bdirs = resolve_batch_subdirs(orig_p or pp, create=False, register=True)
+                            bdirs.xml.mkdir(parents=True, exist_ok=True)
+                            save_analysis_run(run, output_dir=bdirs.xml)
                             xml_name = "—"
                             if auto_export_xml:
-                                out_xml = OUTPUTS_DIR / f"{Path(orig_p).stem}_{run.run_id}.xml"
+                                out_xml = bdirs.xml / f"{Path(orig_p).stem}_{run.run_id}.xml"
                                 export_premiere_xml(
                                     original_video_path=orig_p,
                                     segments=run.segments,
@@ -3699,7 +3910,7 @@ def _render_tab3_gemini(env_status: dict[str, dict[str, object]]) -> None:
                                     model_name=run.model,
                                     normalize_audio=batch_norm_audio,
                                 )
-                                xml_name = out_xml.name
+                                xml_name = f"{bdirs.batch_key}/xml/{out_xml.name}" if bdirs.batch_key else out_xml.name
                             rows.append({
                                 "影片": pp.name,
                                 "標記數": str(len(run.segments)),
@@ -3852,8 +4063,8 @@ def _render_style_distiller_section(env_status: dict[str, dict[str, object]]) ->
     if not gem_ready:
         st.warning("尚未設定有效的 `GEMINI_API_KEY`，請於 `.env` 設定後點擊側邊欄 🔄 即可啟用風格萃取。")
 
-    proxies = sorted(list_video_files(PROXIES_DIR), key=lambda p: p.stat().st_mtime, reverse=True)
-    all_output_srts = sorted(OUTPUTS_DIR.glob("*.srt"), key=lambda p: p.stat().st_mtime, reverse=True)
+    proxies = _list_all_proxies()
+    all_output_srts = _list_all_srts()
     store = load_style_store()
 
     style_workflow = st.radio(
@@ -4424,7 +4635,7 @@ def _render_style_distiller_section(env_status: dict[str, dict[str, object]]) ->
 def _render_tab4_ab_and_style(env_status: dict[str, dict[str, object]]) -> None:
     st.subheader("1. A/B 分析結果並列比對")
 
-    run_files = list_analysis_run_files(OUTPUTS_DIR)
+    run_files = list_analysis_run_files()
     if not run_files:
         st.info(
             f"`{OUTPUTS_DIR}` 內尚無 Gemini 分析 JSON（`*_analysis_*.json`）。"
@@ -4437,7 +4648,7 @@ def _render_tab4_ab_and_style(env_status: dict[str, dict[str, object]]) -> None:
                 "選擇方案 A 分析檔",
                 options=run_files,
                 index=0,
-                format_func=lambda p: p.name,
+                format_func=lambda p: _format_media_with_batch(p, include_size=False),
                 key="tab4_select_a",
             )
         with col_b:
@@ -4446,7 +4657,7 @@ def _render_tab4_ab_and_style(env_status: dict[str, dict[str, object]]) -> None:
                 "選擇方案 B 分析檔（可選不同模型／模式對照）",
                 options=run_files,
                 index=default_b_idx,
-                format_func=lambda p: p.name,
+                format_func=lambda p: _format_media_with_batch(p, include_size=False),
                 key="tab4_select_b",
             )
 
@@ -4576,6 +4787,11 @@ def _render_tab5_full_pipeline(env_status: dict[str, dict[str, object]]) -> None
 
     q_paths: list[str] = [p for p in st.session_state["pipe_queue_paths"] if Path(p).is_file()]
     st.session_state["pipe_queue_paths"] = q_paths
+    if "pipe_q_ms" not in st.session_state:
+        st.session_state["pipe_q_ms"] = list(q_paths)
+    else:
+        valid_set = set(q_paths)
+        st.session_state["pipe_q_ms"] = [p for p in st.session_state["pipe_q_ms"] if p in valid_set]
 
     b1, b2, b3, b4 = st.columns([1.4, 1.2, 1.1, 0.9], vertical_alignment="center")
     include_sub = b3.checkbox("遞迴含子資料夾", value=True, key="pipe_include_sub")
@@ -4587,15 +4803,16 @@ def _render_tab5_full_pipeline(env_status: dict[str, dict[str, object]]) -> None
             found = list_video_files_recursive(d_path) if include_sub else list_video_files(d_path)
             found = [p for p in found if "_proxy_" not in p.stem.lower()]
             existing_set = {str(Path(x).resolve()) for x in q_paths}
-            added = 0
+            added_list: list[str] = []
             for fp in found:
                 rp = str(fp.resolve())
                 if rp not in existing_set:
                     q_paths.append(rp)
                     existing_set.add(rp)
-                    added += 1
+                    added_list.append(rp)
             st.session_state["pipe_queue_paths"] = q_paths
-            st.toast(f"已從「{d_path.name}」加入 {added} 支原片（總計 {len(q_paths)} 支）", icon="📂")
+            st.session_state["pipe_q_ms"] = list(st.session_state.get("pipe_q_ms", [])) + added_list
+            st.toast(f"已從「{d_path.name}」加入 {len(added_list)} 支原片（總計 {len(st.session_state['pipe_q_ms'])} 支）", icon="📂")
             st.rerun()
 
     if b2.button("📄 加入個別檔案（多選）", use_container_width=True, key="pipe_add_files_btn"):
@@ -4603,7 +4820,7 @@ def _render_tab5_full_pipeline(env_status: dict[str, dict[str, object]]) -> None
         if picked_files:
             st.session_state["_pipe_last_dir"] = str(Path(picked_files[0]).parent)
             existing_set = {str(Path(x).resolve()) for x in q_paths}
-            added = 0
+            added_list = []
             for fp_s in picked_files:
                 fp = Path(fp_s)
                 if fp.is_file() and fp.suffix.lower() in VIDEO_EXTENSIONS:
@@ -4611,27 +4828,38 @@ def _render_tab5_full_pipeline(env_status: dict[str, dict[str, object]]) -> None
                     if rp not in existing_set:
                         q_paths.append(rp)
                         existing_set.add(rp)
-                        added += 1
+                        added_list.append(rp)
             st.session_state["pipe_queue_paths"] = q_paths
-            st.toast(f"已加入 {added} 支原片（總計 {len(q_paths)} 支）", icon="📄")
+            st.session_state["pipe_q_ms"] = list(st.session_state.get("pipe_q_ms", [])) + added_list
+            st.toast(f"已加入 {len(added_list)} 支原片（總計 {len(st.session_state['pipe_q_ms'])} 支）", icon="📄")
             st.rerun()
 
     if b4.button("🗑️ 清空佇列", use_container_width=True, disabled=len(q_paths) == 0, key="pipe_clear_q_btn"):
         st.session_state["pipe_queue_paths"] = []
+        st.session_state["pipe_q_ms"] = []
         st.rerun()
 
+    active_q_paths: list[str] = []
     if q_paths:
-        # Allow quick removal of individual clips while showing folder/filename clearly
-        keep_selected = st.multiselect(
-            f"已排入佇列的原片（共 {len(q_paths)} 支，可點 × 移除）：",
+        # Stable widget key (never changes on item removal) so rapid × clicks never flash or drop removals
+        active_q_paths = st.multiselect(
+            f"已排入佇列的原片（已選 {len(st.session_state.get('pipe_q_ms', []))} / 共 {len(q_paths)} 支，可連續點 × 移除）：",
             options=q_paths,
-            default=q_paths,
             format_func=lambda s: f"{Path(s).parent.name}/{Path(s).name}",
-            key=f"pipe_q_ms_{len(q_paths)}",
+            key="pipe_q_ms",
         )
-        if len(keep_selected) != len(q_paths):
-            st.session_state["pipe_queue_paths"] = keep_selected
-            st.rerun()
+        batch_preview_keys = sorted(
+            {
+                k
+                for k in (resolve_batch_subdirs(p, create=False, register=False).batch_key for p in active_q_paths)
+                if k
+            }
+        )
+        if batch_preview_keys:
+            folders_str = "、".join(f"`workspace/batches/{k}/`" for k in batch_preview_keys[:4])
+            if len(batch_preview_keys) > 4:
+                folders_str += f" 等共 {len(batch_preview_keys)} 組"
+            st.caption(f"📁 外部來源將自動分類存至 {folders_str}（內含 `proxies` / `transcripts` / `xml` 子資料夾）。")
 
     st.divider()
     st.subheader("2. 批次管線參數（自動跳過已完成階段）")
@@ -4711,7 +4939,7 @@ def _render_tab5_full_pipeline(env_status: dict[str, dict[str, object]]) -> None
             )
 
     # Show cross-folder status preview table + Batch 50% cost estimate
-    queued_videos = [Path(p) for p in q_paths]
+    queued_videos = [Path(p) for p in active_q_paths]
     proxy_todo = 0
     stt_todo = 0
     durs: list[float] = []
@@ -4719,15 +4947,15 @@ def _render_tab5_full_pipeline(env_status: dict[str, dict[str, object]]) -> None
         prev_rows = []
         for orig_p in queued_videos:
             durs.append(_cached_probe_duration(str(orig_p), orig_p.stat().st_mtime))
-            has_px = bool(find_existing_proxy_for_original(orig_p, p_res) and (AUDIO_DIR / f"{orig_p.stem}_16k_mono.wav").is_file())
+            has_px = bool(
+                find_existing_proxy_for_original(orig_p, p_res)
+                and find_existing_wav_for_original(orig_p)
+            )
             if not has_px:
                 proxy_todo += 1
-            target_srt = (
-                (OUTPUTS_DIR / f"{orig_p.stem}_{sanitize_model_tag(p_oll_model)}.srt")
-                if (p_enable_oll and p_oll_model)
-                else (OUTPUTS_DIR / f"{orig_p.stem}.srt")
+            has_stt = bool(
+                find_exact_srt_for_original(orig_p, p_oll_model, enable_proofread=p_enable_oll)
             )
-            has_stt = target_srt.is_file()
             if not has_stt:
                 stt_todo += 1
             prev_models = _get_existing_analysis_models_for_video(orig_p)

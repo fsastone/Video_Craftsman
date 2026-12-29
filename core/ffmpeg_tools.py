@@ -561,9 +561,14 @@ def create_proxy_and_audio(
     resolution: Literal["480p", "720p"] = DEFAULT_PROXY_RESOLUTION,
     video_bitrate_mbps: float = DEFAULT_PROXY_BITRATE_MBPS,
     use_nvenc: bool = False,
+    output_dir: Optional[str | Path] = None,
     progress_callback: Optional[ProgressCallback] = None,
 ) -> dict[str, Path]:
     """One-click workflow: generate both Gemini Proxy MP4 and Whisper 16kHz WAV."""
+    src = _validate_input_file(input_path)
+    out_base = clean_user_path(str(output_dir)).resolve() if output_dir else None
+    proxy_out = (out_base / f"{src.stem}_proxy_{resolution}.mp4") if out_base else None
+    audio_out = (out_base / f"{src.stem}_16k_mono.wav") if out_base else None
 
     def _proxy_cb(ratio: float, msg: str) -> None:
         if progress_callback:
@@ -574,14 +579,16 @@ def create_proxy_and_audio(
             progress_callback(0.8 + ratio * 0.2, f"[2/2] {msg}")
 
     proxy_path = create_proxy(
-        input_path=input_path,
+        input_path=src,
+        output_path=proxy_out,
         resolution=resolution,
         video_bitrate_mbps=video_bitrate_mbps,
         use_nvenc=use_nvenc,
         progress_callback=_proxy_cb,
     )
     audio_path = extract_whisper_audio(
-        input_path=input_path,
+        input_path=src,
+        output_path=audio_out,
         progress_callback=_audio_cb,
     )
     if progress_callback:

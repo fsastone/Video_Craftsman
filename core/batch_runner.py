@@ -23,7 +23,7 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
-from core.config import OUTPUTS_DIR, ensure_workspace_dirs
+from core.config import OUTPUTS_DIR, ensure_workspace_dirs, resolve_batch_subdirs
 from core.gemini_analyzer import (
     USD_TO_TWD,
     AnalysisMode,
@@ -369,10 +369,12 @@ def start_gemini_batch_job(
                             delete_remote_file=False,
                             progress_callback=_cb,
                         )
-                        saved_json = save_analysis_run(run)
+                        bdirs = resolve_batch_subdirs(item.original_path or item.proxy_path, create=False, register=True)
+                        bdirs.xml.mkdir(parents=True, exist_ok=True)
+                        saved_json = save_analysis_run(run, output_dir=bdirs.xml)
                         xml_name = "—"
                         if auto_export_xml:
-                            out_xml = OUTPUTS_DIR / f"{Path(item.original_path).stem}_{run.run_id}.xml"
+                            out_xml = bdirs.xml / f"{Path(item.original_path).stem}_{run.run_id}.xml"
                             export_premiere_xml(
                                 original_video_path=item.original_path,
                                 segments=run.segments,
@@ -381,7 +383,7 @@ def start_gemini_batch_job(
                                 model_name=run.model,
                                 normalize_audio=normalize_audio,
                             )
-                            xml_name = out_xml.name
+                            xml_name = f"{bdirs.batch_key}/xml/{out_xml.name}" if bdirs.batch_key else out_xml.name
 
                         cost_twd = round(compute_run_cost_usd(run) * USD_TO_TWD, 2)
                         with _RUNNER_LOCK:
