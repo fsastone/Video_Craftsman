@@ -45,22 +45,20 @@ flowchart TD
 ## 🧩 四大模組核心特色
 
 ### 1. 🎬 FFmpeg 轉檔器（`core/ffmpeg_tools.py`）
-* **一鍵前製瘦身**：批次壓出 480p／720p 低碼率 Proxy（**體積縮減 90%+**，大幅加速雲端上傳）與 16kHz 單聲道 WAV。
-* **多元編碼與全 GPU 加速**：支援 NVIDIA NVENC 全 GPU 轉碼管線，以及 AV1、H.265、VP9 等進階編碼，可同時作為日常輕量轉檔工具。
+* **解決痛點**：高碼率原片動輒數百 MB，直接送雲端 AI 分析既拖慢上傳又消耗流量；日常製作前後也常需要快速轉檔。
+* **核心價值**：一鍵壓出專供 Gemini API 分析用的輕量 Proxy（**體積縮減 90%+**）與 16kHz 單聲道 WAV，同時內建 GPU 加速與 AV1／H.265／VP9 等主流編碼，兼作日常快速本機轉檔工具。
 
 ### 2. 📝 Whisper 轉錄器（`core/whisper_engine.py`）
-* **四重混合精準校對管線**：結合 **Whisper 毫秒字詞時間軸 ＋ 選配 SenseVoice 中文聲學雙耳交叉輔助 ＋ 本機分類辭庫（IDF 拼音模糊檢索）＋ Ollama 動態顯存校對**，實測將專業領域課程影片的字幕精準度拉升至 **93%～98%**。
-* **抗幻覺與零顯存溢出**：內建低音量無削波正規化、去除句尾語助詞與破碎短句重組，並依 RTX 顯卡剩餘 VRAM 自動調整 `num_ctx` 確保全速 GPU 運算；所有個人專有名詞辭庫僅存於本機 `workspace/glossary.json`（不進 Git）。
+* **解決痛點**：通用語音辨識面對高度專業術語、偏低收音或重複示範時極易聽錯名詞與產生幻覺，人工逐字校對耗時巨大。
+* **核心價值**：整合 **Whisper 毫秒時間軸 ＋ 選配 SenseVoice 中文聲學雙耳輔助 ＋ 本機分類辭庫（IDF 拼音模糊檢索）＋ Ollama 本地校對**四重管線，實測將專業領域字幕精準度拉升至 **93%～98%**，並自動完成 15 字斷句與去語助詞（個人辭庫僅存本機，不上傳 Git）。
 
-### 3. 🤖 Gemini 剪輯助手（`core/gemini_analyzer.py`、`core/batch_runner.py`）
-* **高 CP 值跳剪級分析**：結合原生 Agentic 動態按需讀取與綁定風格檔的 Few-Shot 切分示範，讓輕量主力模型（`gemini-3.8-flash`）即可達到接近高階模型的細粒度跳剪表現，搭 Flex 半價單支花費可壓至 **約 NT$1～2**。
-* **防呆並行背景排程（1～5 支同時排隊）**：Flex 模式一律啟用（Standard 模式達 3 支或超過 10 分鐘自動啟用），支援多支影片同時在雲端排隊、**縮短約 3 倍總等待時間**；全程附帶付費二次確認視窗、防誤關分頁／重整中斷、防 Windows 休眠與免重傳 503／斷網自動重試。
+### 3. 🤖 Gemini 剪輯助手 ＆ 📦 背景批次管線（`core/gemini_analyzer.py`、`core/pipeline_runner.py`）
+* **解決痛點**：面對數十支長原片，逐支重看、找重點、挑口吃是剪輯流程中最枯燥且最消耗專注力的瓶頸。
+* **核心價值**：讓 AI 扮演「**剪輯助理**」，自動完成整批原片的重點判讀與預剪輯（搭配風格檔即可用輕量主力模型達到 **80%+ 預剪準度**，單支成本壓至 **約 NT$1～2**），直接輸出已預切刀口、三色標記並附帶判斷理由與音量正規化的 Premiere Pro XML，讓剪輯師打開時間軸就能直接進入精修與節奏微調；另提供跨資料夾一鍵背景批次管線，一次消化大量課程原片。
 
-### 4. ⚖️ A/B 分析與風格萃取（`core/style_distiller.py`、`core/xml_exporter.py`）
-* **風格萃取與多樣本平均化**：自動配對多組「原片＋成片」反推個人保留／刪除標準、量化切分粒度與專屬 Few-Shot 示範，並支援多組樣本整合蒸餾，結果自動同步至剪輯助手。
-* **開箱即剪的 Premiere Pro XML（`xmeml v4`）**：
-  * 自動解析手機直幅旋轉中繼資料（Display Matrix ±90°）對應正確直／橫幅序列尺寸，並以 `{檔名}_{模型簡稱}` 命名序列避免批次匯入撞名。
-  * 支援三段式粗剪軌（`無` / `🟢 僅保留` / `🟢+🟡`），並內建 **EBU R128（-16 LUFS）音量正規化 ＋ 數學防爆音前瞻壓峰關鍵幀（-1.5 dBFS 上限）**，解決單點爆音限制整軌拉大音量的痛點。
+### 4. ⚖️ A/B 分析與風格萃取（`core/style_distiller.py`）
+* **解決痛點**：想讓 AI 貼合個人剪輯節奏，往往得反覆手調冗長又難以收斂的 Prompt（Prompt Fine-tuning），費時且不易維持一致手感。
+* **核心價值**：把繁瑣的 Prompt 調校直接交給 AI 自己學習——只需提供既有的「原片 vs. 成片」配對，即可自動反推保留／刪除準則與專屬 Few-Shot 範例，並支援多組樣本平均化為個人風格檔；搭配同片多模型 A/B 並列比對，快速鎖定準度與成本的最佳甜蜜點。
 
 ---
 
@@ -72,23 +70,26 @@ Video_Craftsman/
 ├── .gitignore                  # 排除 .env, .venv/, workspace/ 與個人參考文件
 ├── requirements.txt            # Python 依賴套件（輕量化，不含模型權重）
 ├── launch_video_craftsman.vbs  # Windows 無黑窗一鍵啟動器（關分頁自動關閉伺服器）
-├── app.py                      # Streamlit 共用 Web UI 入口（四大分頁）
+├── app.py                      # Streamlit 共用 Web UI 入口（五大分頁）
 ├── core/
 │   ├── __init__.py
-│   ├── config.py               # 環境載入、路徑管理、狀態檢測與本機辭庫讀寫
+│   ├── config.py               # 環境載入、批次隔離路徑、狀態檢測與本機辭庫讀寫
 │   ├── ffmpeg_tools.py         # 模組 1：FFmpeg Proxy、WAV 與多編碼轉檔
 │   ├── whisper_engine.py       # 模組 2：Whisper 轉錄、SenseVoice 雙耳輔助與 Ollama 校對
 │   ├── gemini_analyzer.py      # 模組 3A：Gemini File API、Agentic/Flex 分析與費用預估
-│   ├── batch_runner.py         # 模組 3B：背景並行批次排程器（防休眠、防誤關、免重傳重試）
+│   ├── batch_runner.py         # 模組 3B：Flex 並行背景排程器（防休眠、防誤關、免重傳重試）
+│   ├── gemini_batch_api.py     # 模組 3C：Gemini 雲端 Batch API（半價、抗 503、關機續接）
+│   ├── pipeline_runner.py      # 模組 3D：跨資料夾一鍵背景管線（含本機 100% 完成安全閘門）
 │   ├── style_distiller.py      # 模組 4A：原片 vs. 成片風格萃取與多樣本平均化
-│   └── xml_exporter.py         # 模組 4B：Premiere Pro XML 匯出與 LUFS 音量壓峰
+│   └── xml_exporter.py         # 模組 4B：Premiere Pro 預切刀口 XML、旋轉補償與 LUFS 壓峰
 └── workspace/                  # 執行期本機資料夾（自動建立，不進 Git）
     ├── glossary.json           # 個人專有名詞辭庫（僅存本機）
     ├── style_profiles.json     # 個人剪輯風格樣本與風格檔（僅存本機）
-    ├── samples/                # 來源影片
-    ├── proxies/                # 代理檔與轉檔輸出
-    ├── audio/                  # 16kHz 單聲道 WAV
-    └── outputs/                # 產出 .srt, .json, .xml
+    ├── samples/                # 單檔來源影片
+    ├── proxies/                # 單檔代理檔與轉檔輸出
+    ├── audio/                  # 單檔 16kHz 單聲道 WAV
+    ├── outputs/                # 單檔產出 .srt, .json, .xml
+    └── batches/                # 外部批次自動隔離區（依來源資料夾名分 proxies/transcripts/xml）
 ```
 
 ---
